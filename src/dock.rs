@@ -1,0 +1,131 @@
+//! Where the window goes: where the user put it, or next to Mine Terminal's. Only sums, no windows.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub l: i32,
+    pub t: i32,
+    pub r: i32,
+    pub b: i32,
+}
+
+impl Rect {
+    pub const fn new(l: i32, t: i32, r: i32, b: i32) -> Rect {
+        Rect { l, t, r, b }
+    }
+    pub fn w(&self) -> i32 {
+        self.r - self.l
+    }
+    pub fn h(&self) -> i32 {
+        self.b - self.t
+    }
+    fn shared(&self, o: &Rect) -> i64 {
+        let (w, h) = (self.r.min(o.r) - self.l.max(o.l), self.b.min(o.b) - self.t.max(o.t));
+        if w > 0 && h > 0 { w as i64 * h as i64 } else { 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub all: Rect,
+    /// Without the taskbar.
+    pub work: Rect,
+}
+
+/// The screen most of `r` is on.
+pub fn screen_of(r: &Rect, screens: &[Screen]) -> Option<Screen> {
+    screens.iter().copied().max_by_key(|s| s.all.shared(r)).filter(|s| s.all.shared(r) > 0)
+}
+
+/// Lower than this nothing could be read.
+const LOW: i32 = 120;
+
+/// Next to a terminal that is at `term`, on the same screen: at its right, or at its left. None: there is no room (it
+/// is maximized, say), and it is not covered.
+pub fn beside(term: Rect, screens: &[Screen], size: (i32, i32), gap: i32) -> Option<Rect> {
+    let k = screen_of(&term, screens)?.work;
+    let t = term.t.max(k.t);
+    let b = (t + size.1).min(term.b).min(k.b);
+    [term.r + gap, term.l - gap - size.0].into_iter().map(|l| Rect::new(l, t, l + size.0, b)).find(|r| r.l >= k.l && r.r <= k.r && r.h() >= LOW)
+}
+
+/// Where it was put if that can still be seen, else at the top right of the first screen. Moved up where it would go
+/// under the taskbar.
+pub fn alone(at: Option<(i32, i32)>, size: (i32, i32), screens: &[Screen], margin: i32) -> Rect {
+    let (w, h) = size;
+    let seen = at.and_then(|(x, y)| {
+        // Enough of its top to take hold of.
+        let top = Rect::new(x, y, x + w, y + margin.max(1));
+        let s = screen_of(&top, screens)?;
+        (s.work.shared(&top) * 3 >= w as i64 * top.h() as i64).then_some((x, y, s))
+    });
+    let (x, y, s) = match (seen, screens.first()) {
+        (Some(v), _) => v,
+        (None, Some(s)) => (s.work.r - w - margin, s.work.t + margin, *s),
+        (None, None) => return Rect::new(0, 0, w, h),
+    };
+    let h = h.min(s.work.h());
+    let y = y.min(s.work.b - h).max(s.work.t);
+    Rect::new(x, y, x + w, y + h)
+}
+
+/// While it is moved: a side that comes this `near` to the screen's edge goes to it.
+pub fn snap(r: Rect, screens: &[Screen], near: i32) -> Rect {
+    let Some(k) = screen_of(&r, screens).map(|s| s.work) else { return r };
+    let to = |low: i32, high: i32, a: i32, b: i32| {
+        if (a - low).abs() <= near {
+            low - a
+        } else if (b - high).abs() <= near {
+            high - b
+        } else {
+            0
+        }
+    };
+    let (x, y) = (to(k.l, k.r, r.l, r.r), to(k.t, k.b, r.t, r.b));
+    Rect::new(r.l + x, r.t + y, r.r + x, r.b + y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: Screen = Screen { all: Rect::new(0, 0, 1920, 1080), work: Rect::new(0, 0, 1920, 1032) };
+    const TWO: Screen = Screen { all: Rect::new(1920, 0, 3840, 1080), work: Rect::new(1920, 0, 3840, 1032) };
+    const S: (i32, i32) = (340, 300);
+
+    #[test]
+    fn next_to_the_terminal_where_there_is_room() {
+        let t = Rect::new(400, 100, 1400, 900);
+        assert_eq!(beside(t, &[ONE, TWO], S, 4), Some(Rect::new(1404, 100, 1744, 400)));
+        assert_eq!(beside(Rect::new(960, 0, 1920, 1032), &[ONE, TWO], S, 4), Some(Rect::new(616, 0, 956, 300)));
+        // No higher than it is, and not under the taskbar.
+        assert_eq!(beside(Rect::new(400, 100, 1400, 300), &[ONE], S, 4), Some(Rect::new(1404, 100, 1744, 300)));
+        assert_eq!(beside(Rect::new(400, 800, 1400, 1200), &[ONE], S, 4), Some(Rect::new(1404, 800, 1744, 1032)));
+    }
+
+    #[test]
+    fn never_on_it_nor_on_the_other_screen() {
+        assert_eq!(beside(TWO.work, &[ONE, TWO], S, 4), None);
+        assert_eq!(beside(Rect::new(100, 50, 1900, 1000), &[ONE, TWO], S, 4), None);
+        assert_eq!(beside(Rect::new(400, 950, 1400, 1200), &[ONE], S, 4), None);
+        assert_eq!(beside(Rect::new(-31993, -32000, -31847, -31979), &[ONE, TWO], S, 4), None);
+    }
+
+    #[test]
+    fn it_can_always_be_seen() {
+        assert_eq!(alone(None, S, &[ONE, TWO], 24), Rect::new(1556, 24, 1896, 324));
+        assert_eq!(alone(Some((2000, 40)), S, &[ONE, TWO], 24), Rect::new(2000, 40, 2340, 340));
+        // The second screen is gone.
+        assert_eq!(alone(Some((2000, 40)), S, &[ONE], 24), Rect::new(1556, 24, 1896, 324));
+        // Longer than there is room below, or at all.
+        assert_eq!(alone(Some((100, 800)), (340, 640), &[ONE], 24), Rect::new(100, 392, 440, 1032));
+        assert_eq!(alone(Some((100, 800)), (340, 4000), &[ONE], 24), Rect::new(100, 0, 440, 1032));
+    }
+
+    #[test]
+    fn it_goes_to_an_edge_it_comes_near() {
+        assert_eq!(snap(Rect::new(1590, 6, 1930, 306), &[ONE, TWO], 12), Rect::new(1580, 0, 1920, 300));
+        assert_eq!(snap(Rect::new(1925, 740, 2265, 1040), &[ONE, TWO], 12), Rect::new(1920, 732, 2260, 1032));
+        let free = Rect::new(500, 400, 840, 700);
+        assert_eq!(snap(free, &[ONE, TWO], 12), free);
+    }
+}
