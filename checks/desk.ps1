@@ -46,6 +46,8 @@ public class Desk : IDisposable {
   // Whether `a` is right behind `b`, of those that can be seen.
   public bool Behind(IntPtr a, IntPtr b) { return On(() => { IntPtr h = b; do h = GetWindow(h, 2); while (h != IntPtr.Zero && !IsWindowVisible(h)); return h == a; }); }
   public long Send(IntPtr h, uint m, long w, long l) { return On(() => { IntPtr r; return SendMessageTimeoutW(h, m, (IntPtr)w, (IntPtr)l, 2, 3000, out r) == IntPtr.Zero ? -999 : r.ToInt64(); }); }
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public void Post(IntPtr h, uint m, long w, long l) { On(() => PostMessageW(h, m, (IntPtr)w, (IntPtr)l)); }
   public void Move(IntPtr h, int x, int y, int w, int hh) { On(() => SetWindowPos(h, IntPtr.Zero, x, y, w, hh, 0x14)); }
   public void Show(IntPtr h, int c) { On(() => ShowWindow(h, c)); }
   public void Click(IntPtr h, int x, int y) { long l = (long)(y << 16 | x & 0xffff); Send(h, 0x200, 0, l); Send(h, 0x201, 1, l); Send(h, 0x202, 0, l); }
@@ -70,6 +72,30 @@ function New-Home([string] $Dir, [object[]] $Talks, [int[]] $Pids) {
     $say = { param($n) '{"type":"assistant","isSidechain":false,"effort":"xhigh","message":{"model":"' + $t[4] + '","usage":{"input_tokens":2,"cache_read_input_tokens":' + $n + ',"output_tokens":5}}}' + "`n" }
     $text = switch ($t[2]) { -1 { (& $say 366000) + '{"type":"system","subtype":"compact_boundary","isSidechain":false,"compactMetadata":{"postTokens":40000}}' + "`n" } -2 { "{`"type`":`"user`"}`n" } -3 { $null } default { & $say $t[2] } }
     if ($null -ne $text) { [IO.File]::WriteAllText("$c\projects\C--work\$id.jsonl", $text, $utf) }
+  }
+}
+
+# What the AIs keep of today in such a folder: answers of Claude's (one a minute, up to now), Codex's count, and Headroom's
+# limits. $Limits: vendor, account, window, percent, minutes since it was measured, hours left.
+function New-Records([string] $Dir, [int] $Answers, [object[]] $Limits) {
+  $utf = New-Object Text.UTF8Encoding $false
+  $now = [DateTime]::UtcNow; $iso = { param($t) $t.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'") }
+  $lines = for ($i = $Answers; $i -gt 0; $i--) {
+    $t = $now.AddSeconds(-20 * $i); $out = 800 + 300 * [Math]::Sin($i) + 9 * ($i % 7)
+    '{"type":"user","message":{"role":"user","content":"x"},"timestamp":"' + (& $iso $t) + '"}'
+    '{"type":"assistant","timestamp":"' + (& $iso $t.AddSeconds(8)) + '","message":{"id":"m' + $i + '","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":200000,"output_tokens":' + [int] $out + '}}}'
+  }
+  if ($Answers) {
+    [void][IO.Directory]::CreateDirectory("$Dir\.claude\projects\C--other")
+    [IO.File]::WriteAllText("$Dir\.claude\projects\C--other\today.jsonl", ($lines -join "`n") + "`n", $utf)
+    $c = "$Dir\.codex\sessions\$([DateTime]::Now.ToString('yyyy\\MM\\dd'))"; [void][IO.Directory]::CreateDirectory($c)
+    [IO.File]::WriteAllText("$c\r.jsonl", '{"timestamp":"' + (& $iso $now) + '","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2276025,"output_tokens":246953}}}}' + "`n", $utf)
+  }
+  if ($Limits) {
+    [void][IO.Directory]::CreateDirectory("$Dir\.headroom")
+    $ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $all = @{}
+    foreach ($l in $Limits) { $all["$($l[0])|$($l[1])|$($l[2])"] = @{ t = $ms - 60000 * $l[4]; vendor = $l[0]; account = $l[1]; window = $l[2]; used_percent = $l[3]; resets_at = [long] ($ms / 1000 + 3600 * $l[5]) } }
+    [IO.File]::WriteAllText("$Dir\.headroom\latest.json", (ConvertTo-Json @{ samples = $all } -Depth 5), $utf)
   }
 }
 

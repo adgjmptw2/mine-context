@@ -118,6 +118,8 @@ pub struct Span {
     /// None: it began anew and was not measured since.
     pub percent: Option<u64>,
     pub tone: Tone,
+    /// Measured long ago, or not since it began anew.
+    pub old: bool,
     /// Until it begins anew, and the same shorter.
     pub left: [String; 2],
 }

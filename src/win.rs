@@ -268,7 +268,7 @@ impl Ui {
                 let _ = SetWindowTheme(t, w!("DarkMode_Explorer"), None);
                 self.tip.set(t);
                 self.tool(TTM_ADDTOOLW, RECT::default(), "");
-                SendMessageW(t, TTM_SETMAXTIPWIDTH, None, Some(LPARAM((420. * self.dpi.get()) as isize)));
+                self.wide_tips();
             }
         }
         let to = self.hwnd.0 as isize;
@@ -286,7 +286,14 @@ impl Ui {
     fn watching(&self, is: bool) {
         if let Some(w) = self.watch.borrow().as_ref() {
             let k = self.keep.borrow();
-            w.seen(Seen { talks: is, parts: PARTS.map(|p| is && !k.folded && k.shows(p)) });
+            // One there is no room for is not read either, once it is known how much it needs.
+            let there: Vec<Part> = self.top().0.iter().map(|p| p.part).collect();
+            let known = |p| match p {
+                Part::System => self.system.borrow().is_some(),
+                Part::Limits => self.limits.borrow().as_ref().is_some_and(|l| !l.is_empty()),
+                _ => self.counted.borrow().as_ref().is_some_and(|c| c.is_some()),
+            };
+            w.seen(Seen { talks: is, parts: PARTS.map(|p| is && !k.folded && k.shows(p) && (there.contains(&p) || !known(p))) });
         }
     }
 
@@ -324,13 +331,13 @@ impl Ui {
         self.shown.borrow().as_ref().map_or(0, |s| s.rows.len())
     }
 
-    /// How many each of `PARTS` has, whether there is room for them or not; `all`: also when they are put away.
-    fn cells(&self, all: bool) -> [usize; 4] {
+    /// How many each of `PARTS` has, whether there is room for them or not.
+    fn cells(&self) -> [usize; 4] {
         let k = self.keep.borrow();
         let counted = self.counted.borrow();
         let counted = counted.as_ref().and_then(|c| c.as_ref());
         PARTS.map(|p| {
-            if !k.shows(p) || (k.folded && !all) {
+            if !k.shows(p) || k.folded {
                 return 0;
             }
             match p {
@@ -342,22 +349,35 @@ impl Ui {
         })
     }
 
-    /// What is over the conversations now, and how high it is. Two of them are always seen under it.
+    /// Whether there is anything to put away or to unfold. What is put away is not read: it is taken to be there.
+    fn any(&self) -> bool {
+        let k = self.keep.borrow();
+        let counted = self.counted.borrow();
+        let none = |p| match p {
+            Part::System => false,
+            Part::Limits => self.limits.borrow().as_ref().is_some_and(|l| l.is_empty()),
+            _ => matches!(&*counted, Some(None)),
+        };
+        PARTS.into_iter().any(|p| k.shows(p) && !none(p))
+    }
+
+    /// What is over the conversations now, and how high it is. Two of them are seen under it, if the window is high
+    /// enough for that much.
     fn top(&self) -> (Vec<Place>, f32) {
         let (w, h) = self.size();
-        lay(w, h - HEAD - if self.count() == 0 { NONE - 8. } else { HEADING + self.count().min(2) as f32 * ROW }, self.cells(false))
+        lay(w, h - HEAD - if self.count() == 0 { NONE - 8. } else { HEADING + self.count().min(2) as f32 * ROW }, self.cells())
     }
 
     /// How high it would be with all of it in sight.
     fn content(&self, w: f32) -> f32 {
         let n = self.count();
-        HEAD + lay(w, f32::INFINITY, self.cells(false)).1 + if n == 0 { NONE } else { HEADING + n as f32 * ROW + FOOT }
+        HEAD + lay(w, f32::INFINITY, self.cells()).1 + if n == 0 { NONE } else { HEADING + n as f32 * ROW + FOOT }
     }
 
     /// Whether all there is to show was read once: it opens as high as it stays.
     fn ready(&self) -> bool {
         let k = self.keep.borrow();
-        self.shown.borrow().is_some() && (self.late.get() || ((self.system.borrow().is_some() || !k.system) && (self.limits.borrow().is_some() || !k.limits) && (self.counted.borrow().is_some() || !(k.speed || k.today))))
+        self.shown.borrow().is_some() && (self.late.get() || k.folded || ((self.system.borrow().is_some() || !k.system) && (self.limits.borrow().is_some() || !k.limits) && (self.counted.borrow().is_some() || !(k.speed || k.today))))
     }
 
     /// Puts it where it belongs.
@@ -435,7 +455,7 @@ impl Ui {
 
     fn news(&self) {
         let Some(n) = self.watch.borrow().as_ref().map(|w| w.take()) else { return };
-        let before = (self.ready(), self.count(), self.cells(false));
+        let before = (self.ready(), self.count(), self.cells());
         let new = [n.counted.is_some(), n.system.is_some(), n.limits.is_some(), n.counted.is_some()];
         let talks = n.talks.is_some();
         if n.talks.is_some() {
@@ -450,9 +470,10 @@ impl Ui {
         if n.counted.is_some() {
             *self.counted.borrow_mut() = n.counted;
         }
-        if before != (self.ready(), self.count(), self.cells(false)) {
+        if before != (self.ready(), self.count(), self.cells()) {
             self.settle();
             self.redraw();
+            self.watching(self.visible());
         } else {
             let (places, high) = self.top();
             for p in places.iter().filter(|p| new[p.part as usize]) {
@@ -494,7 +515,7 @@ impl Ui {
         match h {
             Hit::None => area(0., 0., 0., 0.),
             // Nothing to put away: no button for it.
-            Hit::Fold if self.cells(true) == [0; 4] => area(0., 0., 0., 0.),
+            Hit::Fold if !self.any() => area(0., 0., 0., 0.),
             Hit::Fold => button(4.),
             Hit::Pin => button(3.),
             Hit::Menu => button(2.),
@@ -581,6 +602,10 @@ impl Ui {
         }
     }
 
+    fn wide_tips(&self) {
+        unsafe { SendMessageW(self.tip.get(), TTM_SETMAXTIPWIDTH, None, Some(LPARAM(self.px(420.) as isize))) };
+    }
+
     fn tool(&self, what: u32, rect: RECT, text: &str) {
         let mut text = wide(text);
         let t = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_SUBCLASS, hwnd: self.hwnd, uId: 1, rect, lpszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
@@ -665,9 +690,6 @@ impl Ui {
                     Part::Today => w!("오늘 쓴 토큰 보이기"),
                 };
                 add(PART + i, text, k.shows(p) && !k.folded);
-                if missing {
-                    let _ = EnableMenuItem(m, (PART + i) as u32, MF_GRAYED);
-                }
             }
             line();
             add(TOP, w!("항상 위에 보이기"), k.on_top);
@@ -762,6 +784,7 @@ impl Ui {
                 }
                 self.scroll_to(self.scroll.get());
                 self.redraw();
+                self.hover(None);
                 self.watching(self.visible());
                 return None;
             }
@@ -800,6 +823,7 @@ impl Ui {
             WM_DPICHANGED => {
                 let new = (wp.0 & 0xffff) as f32 / 96.;
                 let by_how_much = new / self.dpi.replace(new);
+                self.wide_tips();
                 let r = unsafe { *(lp.0 as *const RECT) };
                 if !self.placing.get() {
                     unsafe {

@@ -97,17 +97,16 @@ impl Limits {
 
     /// The accounts of `vendor` that are used now, each with its name if there may be more than one.
     fn accounts(&self, vendor: &str) -> Vec<(String, String)> {
-        let of = |id: &str| self.samples.iter().any(|s| s.vendor == vendor && s.account == id);
-        let mut all: Vec<(String, String)> = match vendor {
+        let all: Vec<(String, String)> = match vendor {
             "claude" => self.claude.iter().filter_map(|(dir, name)| Some((self.logins.get(&format!("claude|{dir}"))?.clone(), name.clone()))).collect(),
-            "codex" => self.codex.clone(),
+            // Its accounts are its folders: of others nothing is said.
+            "codex" => self.codex.iter().filter(|(id, _)| self.samples.iter().any(|s| s.vendor == vendor && s.account == *id)).cloned().collect(),
             _ => self.logins.get(vendor).map(|id| (id.clone(), String::new())).into_iter().collect(),
         };
-        all.retain(|(id, _)| of(id));
         // Two folders may have the same login.
         let mut seen = Vec::new();
-        all.retain(|(id, _)| !seen.contains(id) && { seen.push(id.clone()); true });
-        if all.is_empty() {
+        let mut all: Vec<_> = all.into_iter().filter(|(id, _)| !seen.contains(id) && { seen.push(id.clone()); true }).collect();
+        if all.is_empty() && vendor != "codex" {
             // Not known which: the one measured last.
             all.extend(self.samples.iter().filter(|s| s.vendor == vendor).max_by_key(|s| s.t).map(|s| (s.account.clone(), String::new())));
         }
@@ -119,18 +118,26 @@ impl Limits {
         for (vendor, title) in VENDORS {
             let accounts = self.accounts(vendor);
             let many = accounts.len() > 1;
+            let known = vendor == "claude" || vendor == "agy";
             for (i, (id, name)) in accounts.into_iter().enumerate() {
                 let own: Vec<&Sample> = self.samples.iter().filter(|s| s.vendor == vendor && s.account == id).collect();
                 let title = match (many, name.trim()) {
                     (false, _) => title.to_owned(),
-                    (true, "") => format!("{title} {}", i + 1),
+                    // A name that is somebody's address is not shown.
+                    (true, n) if n.is_empty() || n.contains('@') => format!("{title} {}", i + 1),
                     (true, n) => format!("{title} {n}"),
                 };
-                all.extend(limit(title, &own, now));
+                all.extend(if own.is_empty() && known { Some(waits(title)) } else { limit(title, &own, now) });
             }
         }
         all
     }
+}
+
+/// A login that nothing was measured of yet: what another one has used is not its.
+fn waits(name: String) -> Limit {
+    let spans = SPANS[..2].iter().map(|(_, label)| Span { label, ..Default::default() }).collect();
+    Limit { tip: format!("{name} 사용 한도\r\n이 계정으로는 아직 재지 않았어요 (Headroom)"), name, spans, old: Some("아직 재지 않음".into()) }
 }
 
 fn limit(name: String, own: &[&Sample], now: u64) -> Option<Limit> {
@@ -140,14 +147,16 @@ fn limit(name: String, own: &[&Sample], now: u64) -> Option<Limit> {
     if own.iter().all(|s| over(s)) && now.saturating_sub(last) > DAY {
         return None;
     }
+    let long_ago = |s: &Sample| now.saturating_sub(s.t) > OLD;
     let old = now.saturating_sub(last) > OLD;
     let mut tip = vec![format!("{name} 사용 한도 (쓴 만큼)")];
     let mut spans = Vec::new();
     for (key, label) in SPANS {
-        // Of several kinds of models the one that is used most.
-        let Some(s) = own.iter().filter(|s| s.window == key).max_by(|a, b| (!over(a), a.used_percent).partial_cmp(&(!over(b), b.used_percent)).unwrap()) else { continue };
+        // Of several kinds of models the one that is used most, of those measured last.
+        let newest = own.iter().filter(|s| s.window == key).map(|s| s.t).max().unwrap_or(0);
+        let Some(s) = own.iter().filter(|s| s.window == key && s.t + OLD >= newest).max_by(|a, b| (!over(a), a.used_percent).partial_cmp(&(!over(b), b.used_percent)).unwrap()) else { continue };
         if over(s) {
-            spans.push(Span { label, percent: None, tone: Tone::Calm, left: ["새로 시작".into(), String::new()] });
+            spans.push(Span { label, percent: None, old: true, left: ["새로 시작".into(), String::new()], ..Default::default() });
             tip.push(format!("{label}: 새로 시작했고 아직 재지 않음"));
             continue;
         }
@@ -155,8 +164,10 @@ fn limit(name: String, own: &[&Sample], now: u64) -> Option<Limit> {
         let left = s.resets_at.map(|r| until((r * 1000.) as u64, now));
         // 99.8 is not all of it.
         let percent = if used < 100. { (used.round() as u64).min(99) } else { 100 };
-        tip.push(format!("{label}: {percent}%{}", left.as_ref().map_or(String::new(), |l| format!(", {} 뒤 새로 시작", l[0]))));
-        spans.push(Span { label, percent: Some(percent), tone: if old { Tone::Calm } else if used >= NEAR { Tone::Near } else if used >= HIGH { Tone::High } else { Tone::Calm }, left: left.unwrap_or_default() });
+        let when = if long_ago(s) && !old { format!(" ({}에 잼)", ago(s.t, now)) } else { String::new() };
+        tip.push(format!("{label}: {percent}%{}{when}", left.as_ref().map_or(String::new(), |l| format!(", {} 뒤 새로 시작", l[0]))));
+        let tone = if long_ago(s) { Tone::Calm } else if used >= NEAR { Tone::Near } else if used >= HIGH { Tone::High } else { Tone::Calm };
+        spans.push(Span { label, percent: Some(percent), tone, old: long_ago(s), left: left.unwrap_or_default() });
     }
     if spans.is_empty() {
         return None;
@@ -208,12 +219,40 @@ mod tests {
         assert!(all.iter().all(|l| !l.tip.contains("id:")));
     }
 
+    /// `cargo test --release real_limits -- --ignored --nocapture`: to be held next to `headroom status`.
+    #[test]
+    #[ignore]
+    fn real_limits() {
+        let user = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for l in Limits::new(&crate::homes::homes(&user, Default::default())).read(now) {
+            println!("{} {} {:?}", l.name, l.numbers()[0], l.old);
+        }
+    }
+
     #[test]
     fn what_was_measured_long_ago_is_said_to_be_so() {
         let s = vec![sample("codex", "x:\\me\\.codex", "five_hour", 95., 200, -1.), sample("codex", "x:\\me\\.codex", "weekly", 95., 200, 20.), sample("agy", "id:gone", "weekly", 40., 3000, -5.)];
         let all = limits("old", s, serde_json::json!({}), &home()).read(NOW);
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].numbers()[0].as_str(), all[0].old.as_deref(), all[0].tone()), ("– · 주 95%", Some("3시간 전 값"), Tone::Calm));
+    }
+
+    #[test]
+    fn another_logins_numbers_are_not_this_ones() {
+        let s = vec![sample("claude", "id:before", "weekly", 88., 1, 20.), sample("codex", "x:\\test", "weekly", 80., 0, 100.)];
+        let all = limits("other", s, serde_json::json!({"active_login": {"claude|x:\\me\\.claude": "id:new"}}), &home()).read(NOW);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].numbers()[0].as_str(), all[0].old.as_deref()), ("– · 주 –", Some("아직 재지 않음")));
+    }
+
+    #[test]
+    fn each_span_is_as_old_as_it_was_measured() {
+        let s = vec![sample("opencode", "o", "five_hour", 10., 1, 3.), sample("opencode", "o", "weekly", 96., 120, 30.), sample("agy", "b", "weekly", 90., 200, 9.), sample("agy", "b", "weekly", 12., 1, 9.)];
+        let all = limits("spans", s, serde_json::json!({}), &home()).read(NOW);
+        assert_eq!((all[1].spans[1].old, all[1].tone(), all[1].old.as_deref()), (true, Tone::Calm, None));
+        assert!(all[1].tip.contains("주: 96%, 1일 6시간 뒤 새로 시작 (2시간 전에 잼)"), "{}", all[1].tip);
+        assert_eq!(all[0].spans[0].percent, Some(12));
     }
 
     #[test]

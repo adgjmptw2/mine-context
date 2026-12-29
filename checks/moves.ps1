@@ -1,5 +1,5 @@
-﻿# What it does, tried on a hidden desktop: powershell -File checks\moves.ps1 [-Only own,beside,news]
-param([string] $Exe, [string[]] $Only = @('own', 'beside', 'news'))
+﻿# What it does, tried on a hidden desktop: powershell -File checks\moves.ps1 [-Only own,top,news]
+param([string] $Exe, [string[]] $Only = @('own', 'top', 'news'))
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\desk.ps1"
 if (!$Exe) { $Exe = "$PSScriptRoot\..\target\release\mine-context.exe" }
@@ -22,17 +22,19 @@ function Drag($W, [int] $X, [int] $Y, [int] $Wide, [int] $High) {
   $null = $d.Send($W, 0x231, 0, 0); $d.Move($W, $X, $Y, $Wide, $High); $null = $d.Send($W, 0x232, 0, 0)
 }
 $same = { param($a, $b) "$a" -eq "$b" }
+# How high it is with two conversations, and what is over them.
+$two_rows = 212 + 172
 try {
   $two = @(@('하나', 'idle', 100000, 1, $o), @('둘', 'busy', 200000, 1, $o))
   if ($Only -contains 'own') {
     $h = "$tmp\own"; $a = "$h\data"
     New-Home $h $two @($d.Start($cmd, '/k'), $d.Start($cmd, '/k'))
     $p = Open $a $h; $w = $d.Window($p); $r = $d.Rect($w)
-    Check 'it opens 340 wide, as high as its rows' (($r[2] - $r[0]) -eq 340 -and ($r[3] - $r[1]) -eq 212) "$r"
+    Check 'it opens 340 wide, as high as its rows' (($r[2] - $r[0]) -eq 340 -and ($r[3] - $r[1]) -eq $two_rows) "$r"
     Check 'over all others at first' $d.OnTop($w)
-    Drag $w 60 70 340 212
+    Drag $w 60 70 340 $two_rows
     Check 'where it was put is kept' (& $same (Settings $a).at (60, 70)) (Settings $a)
-    Drag $w 60 70 420 212
+    Drag $w 60 70 420 $two_rows
     $s = Settings $a
     Check 'its width is kept, its height still goes by its rows' ($s.width -eq 420 -and $null -eq $s.height) $s
     Drag $w 60 70 420 300
@@ -62,63 +64,63 @@ try {
     Check 'put where no screen is any more it is seen all the same' ($r[0] -ge 0 -and $r[1] -ge 0) "$r"
     $d.Kill($p)
   }
-  if ($Only -contains 'beside') {
-    $h = "$tmp\beside"; $a = "$h\data"; [void][IO.Directory]::CreateDirectory($a)
+  if ($Only -contains 'top') {
+    $h = "$tmp\top"; $a = "$h\data"; [void][IO.Directory]::CreateDirectory($a)
     New-Home $h $two @($d.Start($cmd, '/k'), $d.Start($cmd, '/k'))
-    [IO.File]::WriteAllText("$a\settings.json", '{"beside":true,"at":[20,500]}')
+    # As the first version left it, when it could go with a terminal.
+    [IO.File]::WriteAllText("$a\settings.json", '{"on_top":true,"beside":true,"at":[20,300],"width":340.0,"height":null}')
     $p = Open $a $h; $w = $d.Window($p)
-    Check 'no terminal: where it was put' (& $same $d.Rect($w) (20, 500, 360, 712)) "$($d.Rect($w))"
-    # A window of another program by the terminal's name (this one's own: moved as by hand, else it goes back by itself).
+    $at = { param($High) & $same $d.Rect($w) (20, 300, 360, (300 + $High)) }
+    Check 'settings of the first version: where it was put' (& $at $two_rows) "$($d.Rect($w))"
     [IO.File]::Copy($Exe, "$tmp\mine-native.exe", $true)
     $t = $d.Start("$tmp\mine-native.exe", "`"--data=$tmp\t`" `"--user=$tmp\none`"")
-    $null = Wait-For { $d.Seen($d.Window($t)) }; $tw = $d.Window($t)
-    $d.Click($tw, 340 - 8 - 80, 18)
-    $d.Move($tw, 500, 100, 800, 600)
-    Check 'a terminal opens: next to it' (Wait-For { & $same $d.Rect($w) (1304, 100, 1644, 312) }) "$($d.Rect($w))"
-    Check 'right behind it, not over everything' ((Wait-For { $d.Behind($w, $tw) }) -and !$d.OnTop($w))
-    $d.Move($tw, 300, 150, 800, 180)
-    Check 'it goes along, no higher than it is' (Wait-For { & $same $d.Rect($w) (1104, 150, 1444, 330) }) "$($d.Rect($w))"
-    Drag $tw 1000 150 900 600
-    Check 'no room at its right: at its left' (Wait-For { & $same $d.Rect($w) (656, 150, 996, 362) }) "$($d.Rect($w))"
-    $d.Show($tw, 6)
-    Check 'minimized: it goes too' (Wait-For { !$d.Seen($w) })
-    $d.Show($tw, 9)
-    Check 'and comes back' (Wait-For { $d.Seen($w) -and (& $same $d.Rect($w) (656, 150, 996, 362)) }) "$($d.Rect($w))"
-    $d.Show($tw, 3)
-    Check 'maximized: not on it but where it was put, over all others' (Wait-For { (& $same $d.Rect($w) (20, 500, 360, 712)) -and $d.OnTop($w) }) "$($d.Rect($w))"
-    $d.Show($tw, 9)
-    Check 'and back next to it' (Wait-For { (& $same $d.Rect($w) (656, 150, 996, 362)) -and !$d.OnTop($w) }) "$($d.Rect($w))"
-    Drag $w 660 155 340 212
-    Check 'a slip of the hand does not part them' (Wait-For { & $same $d.Rect($w) (656, 150, 996, 362) }) "$($d.Rect($w))"
-    $d.Show($w, 6); $d.Move($tw, 500, 100, 800, 600); Start-Sleep -Milliseconds 300; $d.Show($w, 9)
-    Check 'minimized by itself while the terminal moved: next to it when it is back' (Wait-For { & $same $d.Rect($w) (1304, 100, 1644, 312) }) "$($d.Rect($w))"
+    $null = Wait-For { $d.Seen($d.Window($t)) }; $d.Move($d.Window($t), 500, 100, 800, 600); Start-Sleep 3
+    Check 'a terminal opens: it stays where it is, over all others' ((& $at $two_rows) -and $d.OnTop($w)) "$($d.Rect($w))"
     $d.Kill($t)
-    Check 'the terminal is closed: where it was put' (Wait-For { $d.Seen($w) -and (& $same $d.Rect($w) (20, 500, 360, 712)) } 6000) "$($d.Rect($w))"
-    $t = $d.Start("$tmp\mine-native.exe", "`"--data=$tmp\t`" `"--user=$tmp\none`"")
-    $null = Wait-For { $d.Seen($d.Window($t)) }; $tw = $d.Window($t); $d.Move($tw, 500, 100, 800, 600)
-    Check 'the next terminal: next to it again' (Wait-For { & $same $d.Rect($w) (1304, 100, 1644, 312) } 6000) "$($d.Rect($w))"
-    Drag $w 1400 300 340 212
-    Check 'taken away it stays there' ((& $same $d.Rect($w) (1400, 300, 1740, 512)) -and !(Settings $a).beside) "$($d.Rect($w)) $(Settings $a)"
-    $d.Kill($p); $d.Kill($t)
+    $d.Click($w, 340 - 8 - 112, 18)
+    Check 'folded only the conversations are left' ((Wait-For { & $at 212 }) -and (Settings $a).folded) "$($d.Rect($w)) $(Settings $a)"
+    $d.Click($w, 340 - 8 - 112, 18)
+    Check 'and unfolded all of it is back' ((Wait-For { & $at $two_rows }) -and !(Settings $a).folded) "$($d.Rect($w))"
+    New-Records $h 3 @(@('opencode', 'o', 'weekly', 2, 1, 120), @('agy', 'b', 'weekly', 13, 4, 140), @('claude', 'c', 'weekly', 13, 4, 140))
+    Check 'Headroom is there now: its limits are, too' (Wait-For { & $at ($two_rows + 100) } 15000) "$($d.Rect($w))"
+    # Pressed and let go: taken hold of like the title, and nothing hangs.
+    $d.Post($w, 0x201, 1, (100 -shl 16) -bor 60); $d.Post($w, 0x202, 0, (100 -shl 16) -bor 60); Start-Sleep -Milliseconds 300
+    $d.Click($w, 340 - 8 - 112, 18)
+    Check 'a press on the numbers is no harm' (Wait-For { & $at 212 }) "$($d.Rect($w))"
+    $d.Click($w, 340 - 8 - 112, 18)
+    $d.Kill($p)
+    [IO.File]::WriteAllText("$a\settings.json", '{"at":[20,300],"speed":false,"system":false,"limits":false,"today":false}')
+    $p = Open $a $h; $w = $d.Window($p)
+    Check 'none of it wanted: as it was before' (& $at 212) "$($d.Rect($w))"
+    $d.Kill($p)
+    # Folded when it was ended, with only what is read when it can be seen: there is still a button to unfold it.
+    [IO.File]::WriteAllText("$a\settings.json", '{"at":[20,300],"speed":false,"today":false,"limits":false,"folded":true}')
+    $c = [Diagnostics.Stopwatch]::StartNew(); $p = Open $a $h; $w = $d.Window($p); $took = $c.ElapsedMilliseconds
+    Check 'folded it opens as fast' ((& $at 212) -and $took -lt 900) "$took ms $($d.Rect($w))"
+    $d.Click($w, 340 - 8 - 112, 18)
+    Check 'and can be unfolded' (Wait-For { & $at (212 + 88) }) "$($d.Rect($w))"
+    $d.Kill($p)
   }
   if ($Only -contains 'news') {
     $h = "$tmp\news"; $a = "$h\data"
     $x = $d.Start($cmd, '/k'); $y = $d.Start($cmd, '/k'); $z = $d.Start($cmd, '/k')
     New-Home $h $two @($x, $y)
+    # The PC's numbers change by themselves: without them a change is an answer's.
+    [void][IO.Directory]::CreateDirectory($a); [IO.File]::WriteAllText("$a\settings.json", '{"system":false}')
     $p = Open $a $h; $w = $d.Window($p); $q = Get-Process -Id $p
     $high = { $r = $d.Rect($w); $r[3] - $r[1] }
     New-Home $h ($two + , @('셋', 'idle', -3, 0, $o)) @($x, $y, $z)
-    Check 'another conversation: one row more' (Wait-For { (& $high) -eq 282 }) (& $high)
-    $d.Move($w, 700, 300, 340, 282)
+    Check 'another conversation: one row more' (Wait-For { (& $high) -eq 282 + 84 }) (& $high)
+    $d.Move($w, 700, 300, 340, 366)
     $d.Kill($x)
-    Check 'one that ended is gone though its note is still there' (Wait-For { (& $high) -eq 212 }) (& $high)
-    Check 'and it is still where it was moved to' (& $same $d.Rect($w) (700, 300, 1040, 512)) "$($d.Rect($w))"
+    Check 'one that ended is gone though its note is still there' (Wait-For { (& $high) -eq 212 + 84 }) (& $high)
+    Check 'and it is still where it was moved to' (& $same $d.Rect($w) (700, 300, 1040, 596)) "$($d.Rect($w))"
     $n = $q.HandleCount
     $before = $d.Shot($w, "$tmp\a.png"); $f = [IO.File]::ReadAllBytes("$tmp\a.png")
     [IO.File]::AppendAllText("$h\.claude\projects\C--work\talk-1.jsonl", '{"type":"assistant","isSidechain":false,"message":{"model":"claude-opus-5-6","usage":{"input_tokens":350000}}}' + "`n")
     Check 'a new answer is seen' (Wait-For { $null = $d.Shot($w, "$tmp\b.png"); "$([IO.File]::ReadAllBytes("$tmp\b.png"))" -ne "$f" })
     $d.Kill($y); $d.Kill($z)
-    Check 'none left: it says so' (Wait-For { (& $high) -eq 140 }) (& $high)
+    Check 'none left: it says so' (Wait-For { (& $high) -eq 124 + 84 }) (& $high)
     Start-Sleep 3; $q.Refresh()
     # Some things are loaded once; checks\leaks.ps1 looks longer.
     Check 'it holds on to nothing' ($q.HandleCount -le $n + 15) "$n -> $($q.HandleCount)"

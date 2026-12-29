@@ -60,6 +60,8 @@ pub struct Pc {
     /// When the graphics counters are asked again.
     next: Instant,
     lost: u32,
+    /// It was not looked at for a while.
+    anew: bool,
     disk: Option<Cell>,
     disks: Instant,
     last: Option<Instant>,
@@ -72,7 +74,7 @@ fn percent(v: f32) -> String {
 impl Pc {
     pub fn new() -> Pc {
         let now = Instant::now();
-        Pc { times: None, cpu: Kept::default(), ram: Kept::default(), gpu: Kept::default(), card: card(), counters: None, next: now, lost: 0, disk: None, disks: now, last: None }
+        Pc { times: None, cpu: Kept::default(), ram: Kept::default(), gpu: Kept::default(), card: card(), counters: None, next: now, lost: 0, anew: false, disk: None, disks: now, last: None }
     }
 
     /// When to read again. How busy it is, is known only from the second time on: that comes soon.
@@ -84,6 +86,10 @@ impl Pc {
         let now = Instant::now();
         if self.last.replace(now).is_some_and(|l| now - l > GAP) {
             (self.times, self.cpu, self.ram, self.gpu) = (None, Kept::default(), Kept::default(), Kept::default());
+            self.anew = true;
+            if let Some(c) = &mut self.card {
+                c.used = None;
+            }
         }
         let mut all = vec![self.cpu(), self.ram()];
         if self.disk.is_none() || now >= self.disks {
@@ -147,27 +153,29 @@ impl Pc {
         let mut used = None;
         if self.times.is_some() && now >= self.next && !self.cpu.0.is_empty() {
             // The counters take most of a second to open: only once all the rest was shown.
-            let c = match self.counters.take() {
-                Some(c) => Some(c),
-                None => Counters::open(),
-            };
-            let Some(mut c) = c else {
-                // Windows has none: nothing can be said of it.
-                self.card = None;
-                return None;
-            };
-            let from = Instant::now();
-            let read = c.read(&card.key);
-            self.next = now + (from.elapsed() * SHARE).clamp(EVERY / 2, Duration::from_secs(60));
-            match read {
-                Some((p, m)) => {
-                    self.gpu.add(p);
-                    used = Some(m);
-                    self.lost = 0;
+            if let Some(c) = &mut self.counters {
+                let from = Instant::now();
+                let read = c.read(&card.key);
+                self.next = now + (from.elapsed() * SHARE).clamp(EVERY / 2, Duration::from_secs(60));
+                match read {
+                    // Since long ago: not how busy it is now.
+                    Some(_) if std::mem::take(&mut self.anew) => {}
+                    Some((p, m)) => {
+                        self.gpu.add(p);
+                        used = Some(m);
+                        self.lost = 0;
+                    }
+                    None => self.lost += 1,
                 }
-                None => self.lost += 1,
+            } else {
+                // Read from the next time on: what it did since just now is nothing.
+                self.counters = Counters::open();
+                if self.counters.is_none() {
+                    // Windows has none: nothing can be said of it.
+                    self.card = None;
+                    return None;
+                }
             }
-            self.counters = Some(c);
             if self.lost > LOST {
                 (self.lost, self.counters, self.gpu) = (0, None, Kept::default());
                 self.card = crate::pc::card();
@@ -180,11 +188,11 @@ impl Pc {
         }
         // One that shares the PC's memory has none of its own worth telling of.
         let own = card.memory >= 1 << 29;
-        let full = if own { card.used as f64 / card.memory as f64 } else { 0. };
+        let full = card.used.filter(|_| own).map_or(0., |u| u as f64 / card.memory as f64);
         Some(Cell {
             name: "GPU".into(),
             value: self.gpu.0.back().map_or("–".into(), |p| percent(*p)),
-            sub: if own { format!("{:.1}/{}G", card.used as f64 / G, size(card.memory as f64 / G)) } else { "내장 그래픽".into() },
+            sub: if own { format!("{}/{}G", card.used.map_or("–".into(), |u| format!("{:.1}", u as f64 / G)), size(card.memory as f64 / G)) } else { "내장 그래픽".into() },
             tone: if full >= 0.95 { Tone::High } else { Tone::Calm },
             graph: self.gpu.graph(),
             tip: format!("{} (최근 1분)", card.name),
@@ -251,7 +259,11 @@ fn disk() -> Option<Cell> {
 }
 
 fn shown(all: &[(char, f64, f64)], own: char) -> Option<Cell> {
-    let (letter, free, size) = *all.iter().max_by_key(|(l, free, size)| (room(*free, *size) as u8, *l == own))?;
+    let (letter, free, size) = *all.iter().max_by_key(|(l, free, size)| {
+        let tone = room(*free, *size);
+        // Of those that are a worry the fullest.
+        (tone as u8, if tone == Tone::Calm { (*l == own) as i64 } else { -*free as i64 })
+    })?;
     let full = 1. - free / size;
     let left = |free: f64| format!("{}G 남음", self::size(free / G));
     Some(Cell {
@@ -271,7 +283,7 @@ struct Card {
     name: String,
     /// Its own memory, and how much of that is used by all programs.
     memory: u64,
-    used: u64,
+    used: Option<u64>,
 }
 
 /// The one with the most memory of its own.
@@ -285,7 +297,7 @@ fn card() -> Option<Card> {
             key: format!("luid_0x{:08x}_0x{:08x}_", d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
             name: String::from_utf16_lossy(&d.Description[..end]).trim().to_owned(),
             memory: d.DedicatedVideoMemory as u64,
-            used: 0,
+            used: None,
         })
     }
 }
@@ -325,7 +337,7 @@ impl Counters {
     }
 
     /// How busy the card `key` is (0 to 1), and how much of its own memory is used.
-    fn read(&mut self, key: &str) -> Option<(f32, u64)> {
+    fn read(&mut self, key: &str) -> Option<(f32, Option<u64>)> {
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return None;
         }
@@ -337,15 +349,15 @@ impl Counters {
             }
         });
         let most = engines.into_values().reduce(f64::max)?;
-        let mut used = 0.;
+        let mut used = None;
         if let Some(m) = self.memory {
             self.each(m, |name, v| {
                 if after(name, key).is_some() {
-                    used += v;
+                    used = Some(used.unwrap_or(0) + v as u64);
                 }
             });
         }
-        Some(((most / 100.) as f32, used as u64))
+        Some(((most / 100.) as f32, used))
     }
 
     fn each(&mut self, c: PDH_HCOUNTER, mut to: impl FnMut(&str, f64)) {
@@ -411,6 +423,7 @@ mod tests {
         assert_eq!((c.name.as_str(), c.value.as_str(), c.sub.as_str()), ("D:", "99%", "3G 남음"));
         assert_eq!(shown(&all[..1], 'C').unwrap().value, "58%");
         assert_eq!(shown(&[('C', 90. * G, 238. * G), ('D', 100. * G, 931. * G)], 'C').unwrap().name, "C:");
+        assert_eq!(shown(&[('C', 4. * G, 238. * G), ('D', 0.1 * G, 931. * G)], 'C').unwrap().name, "D:");
         assert_eq!(shown(&[], 'C'), None);
     }
 
@@ -437,6 +450,18 @@ mod tests {
         assert_eq!(after(n, "luid_0x00000000_0x0000b5b8_"), Some("phys_0_eng_0_engtype_3D"));
         assert_eq!(after(n, "luid_0x00000000_0x0000b5b9_"), None);
         assert_eq!(after("luid_0x", "luid_0x00000000_0x0000b5b9_"), None);
+    }
+
+    /// `cargo test --release real_pc -- --ignored --nocapture`: to be held next to what Windows says.
+    #[test]
+    #[ignore]
+    fn real_pc() {
+        let mut p = Pc::new();
+        for _ in 0..12 {
+            let all = p.read();
+            println!("{}", all.iter().map(|c| format!("{} {} {}", c.name, c.value, c.sub)).collect::<Vec<_>>().join(" | "));
+            std::thread::sleep(p.next());
+        }
     }
 
     #[test]

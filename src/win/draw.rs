@@ -137,9 +137,6 @@ impl Ui {
         let (places, high) = self.top();
         self.draw_top(p, &places, w, hair, only);
         let under = HEAD + high;
-        if high > 0. {
-            self.fill(p, area(0., under - hair, w, under), LINE);
-        }
         if s.rows.is_empty() {
             let y = under + (h - under) / 2.;
             let says = if s.waits { ["대화를 읽는 중이에요", "폴더가 늦게 답하고 있어요"] } else { ["열린 Claude 대화가 없어요", "Claude Code를 켜면 여기에 나타나요"] };
@@ -210,10 +207,14 @@ impl Ui {
     fn line(&self, p: &Paint, a: D2D_RECT_F, points: &[f32], most: usize, c: u32) {
         let hair = 1. / self.dpi.get();
         self.fill(p, area(a.left, a.bottom - hair, a.right, a.bottom), TRACK);
+        let step = (a.right - a.left) / (most.max(2) - 1) as f32;
+        if let [one] = points {
+            let y = a.bottom - 1. - one.clamp(0., 1.) * (a.bottom - a.top - 2.);
+            self.fill(p, area(a.right - step.max(3.), y - 0.6, a.right, y + 0.6), c);
+        }
         if points.len() < 2 {
             return;
         }
-        let step = (a.right - a.left) / (most.max(2) - 1) as f32;
         let from = a.right - (points.len() - 1) as f32 * step;
         let at: Vec<Vector2> = points.iter().enumerate().map(|(i, v)| Vector2 { X: from + i as f32 * step, Y: a.bottom - 1. - v.clamp(0., 1.) * (a.bottom - a.top - 2.) }).collect();
         let shape = |under: bool| -> Result<ID2D1PathGeometry> {
@@ -263,9 +264,8 @@ impl Ui {
             if q.l > 0. {
                 self.fill(p, area(a.left, a.top, a.left + hair, a.bottom), LINE);
             }
-            if q.t > 0. {
-                self.fill(p, area(a.left, a.top - hair, a.right, a.top), LINE);
-            }
+            // Its own line under it: it may be the only one that is drawn.
+            self.fill(p, area(a.left, a.bottom - hair, a.right, a.bottom), LINE);
             // At the window's edges as far in as the rows; between two of them less.
             let i = area(q.l + if q.l > 0. { 10. } else { PAD }, a.top, q.r - if q.r < w { 10. } else { PAD }, a.bottom);
             match q.part {
@@ -283,7 +283,7 @@ impl Ui {
         let now = if s.now > 0 { format!("{} tok/s", s.now) } else { "–".into() };
         let used = x - a.left + self.write(p, &now, &f.title, TEXT, x, y, a.right - x, false) + 10.;
         let best = format!("오늘 최고 {}", s.best);
-        let says = if c.reading { "기록 읽는 중" } else if s.each.is_empty() { "오늘 답 없음" } else { &best };
+        let says = if c.reading { "기록 읽는 중" } else if s.each.is_empty() { "오늘 잰 답 없음" } else { &best };
         self.write(p, says, &f.small, SUB, a.right, y, wide - used, true);
         // As high as the fastest of those drawn.
         let most = s.each.iter().copied().fold(1., f32::max);
@@ -325,7 +325,7 @@ impl Ui {
         let one = (wide - (n - 1.) * 6.) / n;
         for (i, s) in l.spans.iter().enumerate() {
             let x = a.left + i as f32 * (one + 6.);
-            let c = if l.old.is_some() { SUB } else { tint(s.tone) };
+            let c = if s.old || l.old.is_some() { SUB } else { tint(s.tone) };
             self.bar(p, area(x, a.top + 25., x + one, a.top + 28.), s.percent.unwrap_or(0) as f32 / 100., c);
             if l.old.is_none() {
                 self.write_fit(p, &[&s.left[0], &s.left[1]], &f.model, SUB, x, a.top + 38., one, false);
