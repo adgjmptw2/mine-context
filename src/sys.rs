@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, 
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW};
 use windows::core::{BOOL, PWSTR};
 
@@ -83,8 +84,9 @@ pub fn terminal() -> Option<HWND> {
     })
 }
 
-/// The window a program runs in: that of the nearest one above it that has any.
-pub fn window_above(pid: u32) -> Option<HWND> {
+/// The window a program (started then) runs in: that of the nearest one above it that has any. Explorer is above all
+/// that was started from the desktop, and its windows are folders.
+pub fn window_above(pid: u32, since: u64) -> Option<HWND> {
     let mut parents = HashMap::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
@@ -100,7 +102,7 @@ pub fn window_above(pid: u32) -> Option<HWND> {
     for w in windows() {
         own.entry(pid_of(w)).or_insert(w);
     }
-    let (mut at, mut from) = (pid, started(pid)?);
+    let (mut at, mut from) = (pid, started(pid).filter(|s| since == 0 || *s == since)?);
     for _ in 0..16 {
         if let Some(w) = own.get(&at) {
             return Some(*w);
@@ -108,7 +110,7 @@ pub fn window_above(pid: u32) -> Option<HWND> {
         at = *parents.get(&at)?;
         // Started later than its child: another program that got the number of the one that is gone.
         let began = started(at)?;
-        if began > from {
+        if began > from || exe(at)? == "explorer.exe" {
             return None;
         }
         from = began;
@@ -137,7 +139,9 @@ pub fn screens() -> Vec<Screen> {
         let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if unsafe { GetMonitorInfoW(m, &mut i) }.as_bool() {
             let of = |r: RECT| Rect::new(r.left, r.top, r.right, r.bottom);
-            let s = Screen { all: of(i.rcMonitor), work: of(i.rcWork) };
+            let (mut x, mut y) = (96, 96);
+            let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+            let s = Screen { all: of(i.rcMonitor), work: of(i.rcWork), scale: x.max(96) as f32 / 96. };
             let all = unsafe { &mut *(to.0 as *mut Vec<Screen>) };
             if i.dwFlags & MONITORINFOF_PRIMARY != 0 { all.insert(0, s) } else { all.push(s) }
         }

@@ -36,6 +36,8 @@ pub enum Tone {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub pid: u32,
+    /// When that program was started.
+    pub started: u64,
     pub name: String,
     /// Model and effort.
     pub model: String,
@@ -88,6 +90,7 @@ pub fn row(t: &Talk, now_ms: u64) -> Row {
     let n = &t.note;
     let mut r = Row {
         pid: n.pid,
+        started: n.started,
         name: n.name.clone(),
         percent: "–".into(),
         right: match n.doing {

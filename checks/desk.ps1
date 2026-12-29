@@ -37,6 +37,9 @@ public class Desk : IDisposable {
   public void Kill(int pid) { foreach (PI p in all) if (p.pid == pid) { TerminateProcess(p.p, 1); WaitForSingleObject(p.p, 3000); } }
   T On<T>(Func<T> f) { T r = default(T); Exception x = null; Thread t = new Thread(() => { try { SetThreadDesktop(desk); r = f(); } catch (Exception e) { x = e; } }); t.Start(); t.Join(); if (x != null) throw x; return r; }
   public IntPtr Window(int pid) { return On(() => { IntPtr found = IntPtr.Zero; int best = -1; EnumDesktopWindows(desk, (h, l) => { int p; GetWindowThreadProcessId(h, out p); if (p == pid && (GetWindowLongW(h, -20) & 0x80) == 0 && GetWindow(h, 4) == IntPtr.Zero) { RECT q; GetWindowRect(h, out q); int a = (q.R - q.L) * (q.B - q.T) + (IsWindowVisible(h) ? 1 << 26 : 0); if (a > best) { best = a; found = h; } } return true; }, IntPtr.Zero); return found; }); }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  // A menu (#32768) or a tip (tooltips_class32) it shows now.
+  public IntPtr Popup(int pid, string kind, bool hidden = false) { return On(() => { IntPtr found = IntPtr.Zero; EnumDesktopWindows(desk, (h, l) => { int p; GetWindowThreadProcessId(h, out p); StringBuilder c = new StringBuilder(64); GetClassNameW(h, c, 64); if (p == pid && (hidden || IsWindowVisible(h)) && c.ToString() == kind) found = h; return true; }, IntPtr.Zero); return found; }); }
   public int[] Rect(IntPtr h) { return On(() => { RECT r; GetWindowRect(h, out r); return new[] { r.L, r.T, r.R, r.B }; }); }
   public bool Seen(IntPtr h) { return On(() => IsWindowVisible(h)); }
   public bool OnTop(IntPtr h) { return On(() => (GetWindowLongW(h, -20) & 8) != 0); }

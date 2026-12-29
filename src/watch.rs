@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::claude::{self, Log, Settings};
+use crate::claude::{self, Log, Note, Settings};
 use crate::look::{Read, Row, Talk, heading, row};
 use crate::sys;
 
@@ -31,7 +31,9 @@ impl Home {
 pub fn homes(user: &Path, named: Option<PathBuf>, accounts: &str) -> Vec<Home> {
     let mut all = vec![Home { dir: user.join(".claude"), own: user.join(".claude.json") }];
     for d in named.into_iter().chain(account_dirs(accounts, user)) {
-        if d.is_absolute() && all.iter().all(|h| h.dir != d) {
+        // The same folder may be written in more than one way.
+        let one = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        if d.is_absolute() && all.iter().all(|h| one(&h.dir) != one(&d)) {
             all.push(Home::at(d));
         }
     }
@@ -77,25 +79,31 @@ struct Place {
 struct Reader {
     places: Vec<Place>,
     logs: HashMap<(usize, String), Kept>,
+    /// Each note as it was last read whole.
+    notes: HashMap<PathBuf, Note>,
 }
 
 impl Reader {
     fn new(homes: Vec<Home>) -> Reader {
         let places = homes.into_iter().map(|home| Place { home, settings: Settings::parse("", ""), stamp: [None; 2], next: None }).collect();
-        Reader { places, logs: HashMap::new() }
+        Reader { places, logs: HashMap::new(), notes: HashMap::new() }
     }
 
     fn talks(&mut self, alive: impl Fn(u32, u64) -> bool) -> Vec<Talk> {
         let now = Instant::now();
         let mut talks = Vec::new();
+        let mut notes = HashMap::new();
         for (i, p) in self.places.iter_mut().enumerate() {
-            let Ok(notes) = std::fs::read_dir(p.home.dir.join("sessions")) else { continue };
-            for f in notes.flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|e| e == "json")) {
-                // Caught while it was being written: it is whole the next time.
-                let Some(note) = std::fs::read_to_string(f).ok().and_then(|t| claude::note(&t)) else { continue };
+            let Ok(files) = std::fs::read_dir(p.home.dir.join("sessions")) else { continue };
+            for f in files.flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|e| e == "json")) {
+                // Caught while it was being written: as it was before.
+                let text = std::fs::read_to_string(&f).unwrap_or_default();
+                let whole = serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok();
+                let Some(note) = (if whole { claude::note(&text) } else { self.notes.remove(&f) }) else { continue };
                 if !alive(note.pid, note.started) {
                     continue;
                 }
+                notes.insert(f, note.clone());
                 if p.next.is_none_or(|t| now >= t) {
                     p.refresh(now);
                 }
@@ -107,6 +115,7 @@ impl Reader {
                 talks.push(Talk { note, log, full, compacts: p.settings.compacts() });
             }
         }
+        self.notes = notes;
         let open: Vec<&str> = talks.iter().map(|t| t.note.session.as_str()).collect();
         self.logs.retain(|(_, s), _| open.contains(&s.as_str()));
         // As they were opened: a row stays where it is.
@@ -121,9 +130,15 @@ impl Place {
         let files = [self.home.dir.join("settings.json"), self.home.own.clone()];
         let stamp = files.each_ref().map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
         if stamp != self.stamp {
-            let [all, own] = files.map(|f| std::fs::read_to_string(f).unwrap_or_default());
-            self.settings = Settings::parse(&all, &own);
-            self.stamp = stamp;
+            // One that is there but cannot be read, or not whole: what was read before holds until the next look.
+            let read = |f: &PathBuf| match std::fs::read_to_string(f) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+                r => r.ok(),
+            };
+            if let Some(s) = read(&files[0]).zip(read(&files[1])).and_then(|(all, own)| Settings::whole(&all, &own)) {
+                self.settings = s;
+                self.stamp = stamp;
+            }
         }
     }
 }
@@ -152,6 +167,8 @@ fn follow(logs: &mut HashMap<(usize, String), Kept>, key: (usize, String), home:
 /// All there is to show.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
+    /// Nothing was read yet.
+    pub waits: bool,
     pub heading: String,
     pub rows: Vec<Row>,
 }
@@ -183,7 +200,7 @@ impl Watch {
             drop(seen);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             let talks = reader.talks(|pid, from| sys::started(pid).is_some_and(|t| from == 0 || t == from));
-            let shown = Shown { heading: heading(&talks), rows: talks.iter().map(|t| row(t, now)).collect() };
+            let shown = Shown { waits: false, heading: heading(&talks), rows: talks.iter().map(|t| row(t, now)).collect() };
             if last.as_ref() != Some(&shown) {
                 *self.news.lock().unwrap() = Some(shown.clone());
                 last = Some(shown);
@@ -247,6 +264,15 @@ mod tests {
         r.places[0].next = None;
         let t = r.talks(alive);
         assert_eq!((used(&t)[0].1, t[0].full), (Some(120_000), Some(167_000)));
+        // Caught half written: what was read before holds.
+        write(c.join("settings.json"), r#"{"autoCompactWindow":"#);
+        write(c.join("sessions\\1.json"), "{\"pid\":1,");
+        r.places[0].next = None;
+        let t = r.talks(alive);
+        assert_eq!((t.len(), used(&t)[0].1, t[0].full), (2, Some(120_000), Some(167_000)));
+        write(c.join("settings.json"), "{}");
+        r.places[0].next = None;
+        assert_eq!(r.talks(alive)[1].full, Some(367_000));
         // `/clear`: the same program, another conversation that has said nothing.
         write(c.join("sessions\\1.json"), &note(1, "new", "첫째"));
         assert_eq!(r.talks(alive)[0].log, Read::Nothing);

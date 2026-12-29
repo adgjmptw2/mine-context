@@ -20,6 +20,15 @@ try {
     $null = Wait-For { $d.Seen($d.Window($p)) }
     Start-Sleep -Milliseconds 300
     "$k $($d.Shot($d.Window($p), "$Out\$k.png"))"
+    if ($k -eq 'three') {
+      # There is no mouse on this desktop to rest on a row: the tip is told to come up (TTM_POPUP).
+      $w = $d.Window($p); $t = $d.Popup($p, 'tooltips_class32', $true)
+      "tools $($d.Send($t, 0x40D, 0, 0))"
+      $null = $d.Send($w, 0x200, 0, (100 -shl 16) -bor 60); $null = $d.Send($t, 0x422, 0, 0)
+      if (Wait-For { $d.Seen($t) } 1500) { Start-Sleep -Milliseconds 300; "tip $($d.Shot($t, "$Out\tip.png"))" } else { 'no tip' }
+      $d.Click($w, 340 - 8 - 48, 18)
+      if (Wait-For { $d.Popup($p, '#32768') -ne 0 } 3000) { "menu $($d.Shot($d.Popup($p, '#32768'), "$Out\menu.png"))" } else { 'no menu' }
+    }
     if ($k -eq 'many') {
       $w = $d.Window($p); $r = $d.Rect($w)
       $d.Move($w, $r[0], $r[1], 250, 330); $null = $d.Send($w, 0x20A, -240 -shl 16, 0); $null = $d.Send($w, 0x200, 0, (150 -shl 16) -bor 60)

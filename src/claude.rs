@@ -245,6 +245,12 @@ fn tokens(v: &Value) -> Option<u64> {
 }
 
 impl Settings {
+    /// The two files' texts; none if one of them is not whole (caught while it was written).
+    pub fn whole(settings: &str, own: &str) -> Option<Settings> {
+        let ok = |t: &str| t.trim().is_empty() || serde_json::from_str::<serde::de::IgnoredAny>(t).is_ok();
+        (ok(settings) && ok(own)).then(|| Settings::parse(settings, own))
+    }
+
     /// `settings`: settings.json. `own`: `.claude.json`, where `/config` keeps whether it compacts by itself.
     pub fn parse(settings: &str, own: &str) -> Settings {
         #[derive(Default, Deserialize)]

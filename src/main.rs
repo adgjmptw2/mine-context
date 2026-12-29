@@ -50,7 +50,7 @@ fn main() {
         }
         (None, None) => Vec::new(),
     };
-    let data = given.or_else(|| env("LOCALAPPDATA").map(|d| d.join("Mine Context"))).unwrap_or_else(std::env::temp_dir);
+    let data = given.or_else(|| env("LOCALAPPDATA").map(|d| d.join("Mine Context"))).unwrap_or_else(|| std::env::temp_dir().join("Mine Context"));
     if let Err(e) = win::run(&class, data, homes) {
         let text = win::wide(&format!("창을 열지 못했어요.\n{e}"));
         unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Mine Context"), MB_ICONERROR) };
