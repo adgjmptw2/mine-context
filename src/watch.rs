@@ -161,6 +161,7 @@ pub struct Watch {
     news: Mutex<News>,
     /// Where the open conversations work: none before they were read.
     open: Mutex<Option<Vec<(PathBuf, String)>>>,
+    known: Condvar,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -224,6 +225,7 @@ impl Watch {
             let mut open = self.open.lock().unwrap();
             if open.as_ref() != Some(&reader.open) {
                 *open = Some(reader.open.clone());
+                self.known.notify_all();
             }
             drop(open);
             let now = sys::now();
@@ -251,8 +253,8 @@ impl Watch {
         let mut last = None;
         self.turns(|s| s.any(&[Part::Rules]), || {
             // Which of them are read goes by where the conversations work: it is known in a moment.
-            let Some(open) = self.open.lock().unwrap().clone() else { return Duration::from_millis(20) };
-            let new = reader.read(&open);
+            let open = self.known.wait_while(self.open.lock().unwrap(), |o| o.is_none()).unwrap().clone();
+            let new = reader.read(&open.unwrap_or_default());
             if put(&mut last, new, &mut self.news.lock().unwrap().rules) {
                 tell();
             }
