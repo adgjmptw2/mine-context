@@ -104,6 +104,8 @@ struct Ui {
     /// The terminal it stays next to, and what tells of its moves.
     term: Cell<Option<HWND>>,
     hooks: RefCell<Vec<HWINEVENTHOOK>>,
+    /// Minimized (by the user: with the terminal it is hidden).
+    down: Cell<bool>,
     /// Now next to it, not where the user put it.
     at_side: Cell<bool>,
     /// Being moved or resized by the user: from where, and where the mouse took hold.
@@ -216,6 +218,7 @@ impl Ui {
                 data,
                 term: Cell::new(None),
                 hooks: RefCell::default(),
+                down: Cell::new(false),
                 at_side: Cell::new(false),
                 held: Cell::new(None),
                 watch: RefCell::new(None),
@@ -286,7 +289,8 @@ impl Ui {
 
     /// Puts it where it belongs: next to the terminal, or where the user put it.
     fn settle(&self) {
-        if self.held.get().is_some() || self.shown.borrow().is_none() {
+        // Minimized by the user it stays so; it is put in its place when it comes up again (WM_SIZE).
+        if self.held.get().is_some() || self.shown.borrow().is_none() || unsafe { IsIconic(self.hwnd) }.as_bool() {
             return;
         }
         let k = self.keep.borrow().clone();
@@ -322,10 +326,7 @@ impl Ui {
             } else if side.is_none() && top == k.on_top {
                 flags |= SWP_NOZORDER;
             }
-            if !IsIconic(self.hwnd).as_bool() {
-                flags |= SWP_SHOWWINDOW;
-            }
-            let _ = SetWindowPos(self.hwnd, Some(after), r.l, r.t, r.w(), r.h(), flags);
+            let _ = SetWindowPos(self.hwnd, Some(after), r.l, r.t, r.w(), r.h(), flags | SWP_SHOWWINDOW);
         }
         self.scroll_to(self.scroll.get());
     }
@@ -810,6 +811,12 @@ impl Ui {
             // Somebody takes a picture of it.
             WM_PRINTCLIENT => self.draw(HDC(wp.0 as _)),
             WM_SIZE => {
+                let down = wp.0 == SIZE_MINIMIZED as usize;
+                if self.down.replace(down) && !down {
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), TERMINAL, WPARAM(0), LPARAM(0));
+                    }
+                }
                 self.scroll_to(self.scroll.get());
                 self.redraw();
                 self.watching(self.visible());

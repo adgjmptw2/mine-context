@@ -61,7 +61,7 @@ try {
     [IO.File]::WriteAllText("$a\settings.json", '{"beside":true,"at":[20,500]}')
     $p = Open $a $h; $w = $d.Window($p)
     Check 'no terminal: where it was put' (& $same $d.Rect($w) (20, 500, 360, 712)) "$($d.Rect($w))"
-    # A window of another program by the terminal's name.
+    # A window of another program by the terminal's name (this one's own: moved as by hand, else it goes back by itself).
     [IO.File]::Copy($Exe, "$tmp\mine-native.exe", $true)
     $t = $d.Start("$tmp\mine-native.exe", "`"--data=$tmp\t`" `"--user=$tmp\none`"")
     $null = Wait-For { $d.Seen($d.Window($t)) }; $tw = $d.Window($t)
@@ -71,7 +71,7 @@ try {
     Check 'right behind it, not over everything' ((Wait-For { $d.Behind($w, $tw) }) -and !$d.OnTop($w))
     $d.Move($tw, 300, 150, 800, 180)
     Check 'it goes along, no higher than it is' (Wait-For { & $same $d.Rect($w) (1104, 150, 1444, 330) }) "$($d.Rect($w))"
-    $d.Move($tw, 1000, 150, 900, 600)
+    Drag $tw 1000 150 900 600
     Check 'no room at its right: at its left' (Wait-For { & $same $d.Rect($w) (656, 150, 996, 362) }) "$($d.Rect($w))"
     $d.Show($tw, 6)
     Check 'minimized: it goes too' (Wait-For { !$d.Seen($w) })
@@ -83,6 +83,8 @@ try {
     Check 'and back next to it' (Wait-For { (& $same $d.Rect($w) (656, 150, 996, 362)) -and !$d.OnTop($w) }) "$($d.Rect($w))"
     Drag $w 660 155 340 212
     Check 'a slip of the hand does not part them' (Wait-For { & $same $d.Rect($w) (656, 150, 996, 362) }) "$($d.Rect($w))"
+    $d.Show($w, 6); $d.Move($tw, 500, 100, 800, 600); Start-Sleep -Milliseconds 300; $d.Show($w, 9)
+    Check 'minimized by itself while the terminal moved: next to it when it is back' (Wait-For { & $same $d.Rect($w) (1304, 100, 1644, 312) }) "$($d.Rect($w))"
     $d.Kill($t)
     Check 'the terminal is closed: where it was put' (Wait-For { $d.Seen($w) -and (& $same $d.Rect($w) (20, 500, 360, 712)) } 6000) "$($d.Rect($w))"
     $t = $d.Start("$tmp\mine-native.exe", "`"--data=$tmp\t`" `"--user=$tmp\none`"")
