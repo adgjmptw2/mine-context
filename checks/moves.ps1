@@ -23,14 +23,14 @@ function Drag($W, [int] $X, [int] $Y, [int] $Wide, [int] $High) {
 }
 $same = { param($a, $b) "$a" -eq "$b" }
 # How high it is with two conversations, and what is over them.
-$two_rows = 212 + 172
+$two_rows = 212 + 116
 try {
   $two = @(@('하나', 'idle', 100000, 1, $o), @('둘', 'busy', 200000, 1, $o))
   if ($Only -contains 'own') {
     $h = "$tmp\own"; $a = "$h\data"
     New-Home $h $two @($d.Start($cmd, '/k'), $d.Start($cmd, '/k'))
     $p = Open $a $h; $w = $d.Window($p); $r = $d.Rect($w)
-    Check 'it opens 340 wide, as high as its rows' (($r[2] - $r[0]) -eq 340 -and ($r[3] - $r[1]) -eq $two_rows) "$r"
+    Check 'it opens 340 wide, as high as its rows' (Wait-For { $r = $d.Rect($w); ($r[2] - $r[0]) -eq 340 -and ($r[3] - $r[1]) -eq $two_rows }) "$($d.Rect($w))"
     Check 'over all others at first' $d.OnTop($w)
     Drag $w 60 70 340 $two_rows
     Check 'where it was put is kept' (& $same (Settings $a).at (60, 70)) (Settings $a)
@@ -67,11 +67,11 @@ try {
   if ($Only -contains 'top') {
     $h = "$tmp\top"; $a = "$h\data"; [void][IO.Directory]::CreateDirectory($a)
     New-Home $h $two @($d.Start($cmd, '/k'), $d.Start($cmd, '/k'))
-    # As the first version left it, when it could go with a terminal.
-    [IO.File]::WriteAllText("$a\settings.json", '{"on_top":true,"beside":true,"at":[20,300],"width":340.0,"height":null}')
+    # As earlier versions left it, which could go with a terminal and showed limits.
+    [IO.File]::WriteAllText("$a\settings.json", '{"on_top":true,"beside":true,"limits":true,"at":[20,300],"width":340.0,"height":null}')
     $p = Open $a $h; $w = $d.Window($p)
     $at = { param($High) & $same $d.Rect($w) (20, 300, 360, (300 + $High)) }
-    Check 'settings of the first version: where it was put' (& $at $two_rows) "$($d.Rect($w))"
+    Check 'settings of the first version: where it was put' (Wait-For { & $at $two_rows }) "$($d.Rect($w))"
     [IO.File]::Copy($Exe, "$tmp\mine-native.exe", $true)
     $t = $d.Start("$tmp\mine-native.exe", "`"--data=$tmp\t`" `"--user=$tmp\none`"")
     $null = Wait-For { $d.Seen($d.Window($t)) }; $d.Move($d.Window($t), 500, 100, 800, 600); Start-Sleep 3
@@ -81,20 +81,32 @@ try {
     Check 'folded only the conversations are left' ((Wait-For { & $at 212 }) -and (Settings $a).folded) "$($d.Rect($w)) $(Settings $a)"
     $d.Click($w, 340 - 8 - 112, 18)
     Check 'and unfolded all of it is back' ((Wait-For { & $at $two_rows }) -and !(Settings $a).folded) "$($d.Rect($w))"
-    New-Records $h 3 @(@('opencode', 'o', 'weekly', 2, 1, 120), @('agy', 'b', 'weekly', 13, 4, 140), @('claude', 'c', 'weekly', 13, 4, 140))
-    Check 'Headroom is there now: its limits are, too' (Wait-For { & $at ($two_rows + 100) } 15000) "$($d.Rect($w))"
+    New-Records $h 3 @('claude', 'codex', 'agy')
+    Check 'three models answered: two lines of them' (Wait-For { & $at ($two_rows + 96) } 40000) "$($d.Rect($w))"
+    Check 'as many are kept for the next time' (Wait-For { (Settings $a).models -eq 3 }) (Settings $a)
+    New-Rules $h 5778 @(@('a.md', 3000), @('b.md', 9000), @('c.md', 40))
+    $all = $two_rows + 96 + 36 + 24
+    Check 'a list of notes: how full it is, and the notes' (Wait-For { & $at $all } 15000) "$($d.Rect($w))"
+    $note = 36 + 96 + 88 + 28 + 36 + 12
+    $d.Click($w, 100, $note)
+    Check 'pressed the notes are unfolded' ((Wait-For { & $at ($all + 3 * 24) }) -and (Settings $a).notes) "$($d.Rect($w))"
+    $d.Click($w, 100, $note)
+    Check 'and folded again' ((Wait-For { & $at $all }) -and !(Settings $a).notes) "$($d.Rect($w))"
     # Pressed and let go: taken hold of like the title, and nothing hangs.
     $d.Post($w, 0x201, 1, (100 -shl 16) -bor 60); $d.Post($w, 0x202, 0, (100 -shl 16) -bor 60); Start-Sleep -Milliseconds 300
     $d.Click($w, 340 - 8 - 112, 18)
     Check 'a press on the numbers is no harm' (Wait-For { & $at 212 }) "$($d.Rect($w))"
     $d.Click($w, 340 - 8 - 112, 18)
     $d.Kill($p)
-    [IO.File]::WriteAllText("$a\settings.json", '{"at":[20,300],"speed":false,"system":false,"limits":false,"today":false}')
+    $p = Open $a $h; $w = $d.Window($p); $r = $d.Rect($w)
+    Check 'the next time it opens as high as it stays' (($r[3] - $r[1]) -eq $all) "$r"
+    $d.Kill($p)
+    [IO.File]::WriteAllText("$a\settings.json", '{"at":[20,300],"speed":false,"system":false,"rules":false,"today":false}')
     $p = Open $a $h; $w = $d.Window($p)
     Check 'none of it wanted: as it was before' (& $at 212) "$($d.Rect($w))"
     $d.Kill($p)
     # Folded when it was ended, with only what is read when it can be seen: there is still a button to unfold it.
-    [IO.File]::WriteAllText("$a\settings.json", '{"at":[20,300],"speed":false,"today":false,"limits":false,"folded":true}')
+    [IO.File]::WriteAllText("$a\settings.json", '{"at":[20,300],"speed":false,"today":false,"rules":false,"folded":true}')
     $c = [Diagnostics.Stopwatch]::StartNew(); $p = Open $a $h; $w = $d.Window($p); $took = $c.ElapsedMilliseconds
     Check 'folded it opens as fast' ((& $at 212) -and $took -lt 900) "$took ms $($d.Rect($w))"
     $d.Click($w, 340 - 8 - 112, 18)
@@ -106,21 +118,21 @@ try {
     $x = $d.Start($cmd, '/k'); $y = $d.Start($cmd, '/k'); $z = $d.Start($cmd, '/k')
     New-Home $h $two @($x, $y)
     # The PC's numbers change by themselves: without them a change is an answer's.
-    [void][IO.Directory]::CreateDirectory($a); [IO.File]::WriteAllText("$a\settings.json", '{"system":false}')
+    [void][IO.Directory]::CreateDirectory($a); [IO.File]::WriteAllText("$a\settings.json", '{"system":false,"models":0}')
     $p = Open $a $h; $w = $d.Window($p); $q = Get-Process -Id $p
     $high = { $r = $d.Rect($w); $r[3] - $r[1] }
     New-Home $h ($two + , @('셋', 'idle', -3, 0, $o)) @($x, $y, $z)
-    Check 'another conversation: one row more' (Wait-For { (& $high) -eq 282 + 84 }) (& $high)
-    $d.Move($w, 700, 300, 340, 366)
+    Check 'another conversation: one row more' (Wait-For { (& $high) -eq 282 + 28 }) (& $high)
+    $d.Move($w, 700, 300, 340, 310)
     $d.Kill($x)
-    Check 'one that ended is gone though its note is still there' (Wait-For { (& $high) -eq 212 + 84 }) (& $high)
-    Check 'and it is still where it was moved to' (& $same $d.Rect($w) (700, 300, 1040, 596)) "$($d.Rect($w))"
+    Check 'one that ended is gone though its note is still there' (Wait-For { (& $high) -eq 212 + 28 }) (& $high)
+    Check 'and it is still where it was moved to' (& $same $d.Rect($w) (700, 300, 1040, 540)) "$($d.Rect($w))"
     $n = $q.HandleCount
     $before = $d.Shot($w, "$tmp\a.png"); $f = [IO.File]::ReadAllBytes("$tmp\a.png")
     [IO.File]::AppendAllText("$h\.claude\projects\C--work\talk-1.jsonl", '{"type":"assistant","isSidechain":false,"message":{"model":"claude-opus-5-6","usage":{"input_tokens":350000}}}' + "`n")
     Check 'a new answer is seen' (Wait-For { $null = $d.Shot($w, "$tmp\b.png"); "$([IO.File]::ReadAllBytes("$tmp\b.png"))" -ne "$f" })
     $d.Kill($y); $d.Kill($z)
-    Check 'none left: it says so' (Wait-For { (& $high) -eq 124 + 84 }) (& $high)
+    Check 'none left: it says so' (Wait-For { (& $high) -eq 124 + 28 }) (& $high)
     Start-Sleep 3; $q.Refresh()
     # Some things are loaded once; checks\leaks.ps1 looks longer.
     Check 'it holds on to nothing' ($q.HandleCount -le $n + 15) "$n -> $($q.HandleCount)"

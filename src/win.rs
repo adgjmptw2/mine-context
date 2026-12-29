@@ -23,13 +23,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, Result, w};
 
 use crate::dock::{self, Rect, Screen};
+use crate::counts::MODELS;
 use crate::keep::{Keep, LEAST, WIDTH};
 use crate::homes::Homes;
-use crate::look::many;
-use crate::top::{Cell as PcCell, Counted, Limit, PARTS, Part, Place, lay};
+use crate::look::{many, size};
+use crate::top::{CHOICES, Cell as PcCell, Counted, PARTS, Part, Place, Rules, lay};
 use crate::watch::{Seen, Shown, Watch};
 use crate::{start_up, sys};
 
+const UNIT: &str = " tok/s";
 const HEAD: f32 = 36.;
 const HEADING: f32 = 30.;
 const ROW: f32 = 70.;
@@ -83,6 +85,7 @@ struct Fonts {
     small: IDWriteTextFormat,
     model: IDWriteTextFormat,
     icon: IDWriteTextFormat,
+    arrow: IDWriteTextFormat,
 }
 
 struct Paint {
@@ -112,7 +115,7 @@ struct Ui {
     dpi: Cell<f32>,
     shown: RefCell<Option<Shown>>,
     system: RefCell<Option<Vec<PcCell>>>,
-    limits: RefCell<Option<Vec<Limit>>>,
+    rules: RefCell<Option<Rules>>,
     counted: RefCell<Option<Option<Counted>>>,
     /// It has waited long enough for all of it.
     late: Cell<bool>,
@@ -224,6 +227,7 @@ impl Ui {
                 small: font(text, 12., 400)?,
                 model: font(text, 11., 400)?,
                 icon: font(w!("Segoe MDL2 Assets"), 12., 400)?,
+                arrow: font(w!("Segoe MDL2 Assets"), 8., 400)?,
             };
             let keep = Keep::load(&data);
             Ok(Ui {
@@ -236,7 +240,7 @@ impl Ui {
                 dpi: Cell::new(GetDpiForWindow(hwnd).max(96) as f32 / 96.),
                 shown: RefCell::new(None),
                 system: RefCell::new(None),
-                limits: RefCell::new(None),
+                rules: RefCell::new(None),
                 counted: RefCell::new(None),
                 late: Cell::new(false),
                 scroll: Cell::new(0.),
@@ -286,16 +290,11 @@ impl Ui {
     fn watching(&self, is: bool) {
         if let Some(w) = self.watch.borrow().as_ref() {
             let k = self.keep.borrow();
-            // One there is no room for is not read either, once it is known how much it needs.
+            // One there is something of but no room for is not read either. The rules cost next to nothing, and how much
+            // room they need goes by what is in them.
             let there: Vec<Part> = self.top().0.iter().map(|p| p.part).collect();
-            let known = |p| match p {
-                Part::System => self.system.borrow().is_some(),
-                // Accounts come and go, and to look costs next to nothing.
-                Part::Limits => false,
-                Part::Speed => matches!(&*self.counted.borrow(), Some(Some(c)) if c.speed.is_some()),
-                Part::Today => matches!(&*self.counted.borrow(), Some(Some(_))),
-            };
-            w.seen(Seen { talks: is, parts: PARTS.map(|p| is && !k.folded && k.shows(p) && (there.contains(&p) || !known(p))) });
+            let cells = self.cells();
+            w.seen(Seen { talks: is, parts: PARTS.map(|p| is && !k.folded && k.shows(p) && (there.contains(&p) || cells[p as usize] == 0 || p == Part::Rules)) });
         }
     }
 
@@ -334,19 +333,22 @@ impl Ui {
     }
 
     /// How many each of `PARTS` has, whether there is room for them or not.
-    fn cells(&self) -> [usize; 4] {
+    fn cells(&self) -> [usize; 5] {
         let k = self.keep.borrow();
         let counted = self.counted.borrow();
         let counted = counted.as_ref().and_then(|c| c.as_ref());
+        let rules = self.rules.borrow();
         PARTS.map(|p| {
             if !k.shows(p) || k.folded {
                 return 0;
             }
             match p {
-                Part::Speed => counted.is_some_and(|c| c.speed.is_some()) as usize,
+                // Until they are read there is room for as many as there were the last time.
+                Part::Speed => counted.map_or(0, |c| if c.reading { k.models.min(MODELS) } else { c.speeds.len() }),
                 Part::System => self.system.borrow().as_ref().map_or(0, Vec::len),
-                Part::Limits => self.limits.borrow().as_ref().map_or(0, Vec::len),
                 Part::Today => counted.is_some() as usize,
+                Part::Rules => rules.as_ref().map_or(0, |r| r.files.len()),
+                Part::Notes => rules.as_ref().and_then(|r| r.notes.as_ref()).map_or(0, |n| n.lines(k.notes)),
             }
         })
     }
@@ -361,8 +363,9 @@ impl Ui {
         let counted = self.counted.borrow();
         let none = |p| match p {
             Part::System => false,
-            Part::Limits => self.limits.borrow().as_ref().is_some_and(|l| l.is_empty()),
-            _ => matches!(&*counted, Some(None)),
+            Part::Rules | Part::Notes => self.rules.borrow().as_ref().is_some_and(|r| r.files.is_empty() && r.notes.is_none()),
+            Part::Speed => matches!(&*counted, Some(c) if c.as_ref().is_none_or(|c| !c.reading && c.speeds.is_empty())),
+            Part::Today => matches!(&*counted, Some(None)),
         };
         PARTS.into_iter().any(|p| k.shows(p) && !none(p))
     }
@@ -384,7 +387,7 @@ impl Ui {
     /// Whether all there is to show was read once: it opens as high as it stays.
     fn ready(&self) -> bool {
         let k = self.keep.borrow();
-        self.shown.borrow().is_some() && (self.late.get() || k.folded || ((self.system.borrow().is_some() || !k.system) && (self.limits.borrow().is_some() || !k.limits) && (self.counted.borrow().is_some() || !(k.speed || k.today))))
+        self.shown.borrow().is_some() && (self.late.get() || k.folded || ((self.system.borrow().is_some() || !k.system) && (self.rules.borrow().is_some() || !k.rules) && (self.counted.borrow().is_some() || !(k.speed || k.today))))
     }
 
     /// Puts it where it belongs.
@@ -463,7 +466,7 @@ impl Ui {
     fn news(&self) {
         let Some(n) = self.watch.borrow().as_ref().map(|w| w.take()) else { return };
         let before = (self.ready(), self.count(), self.cells(), self.any());
-        let new = [n.counted.is_some(), n.system.is_some(), n.limits.is_some(), n.counted.is_some()];
+        let new = [n.counted.is_some(), n.system.is_some(), n.counted.is_some(), n.rules.is_some(), n.rules.is_some()];
         let talks = n.talks.is_some();
         if n.talks.is_some() {
             *self.shown.borrow_mut() = n.talks;
@@ -471,11 +474,15 @@ impl Ui {
         if n.system.is_some() {
             *self.system.borrow_mut() = n.system;
         }
-        if n.limits.is_some() {
-            *self.limits.borrow_mut() = n.limits;
+        if n.rules.is_some() {
+            *self.rules.borrow_mut() = n.rules;
         }
-        if n.counted.is_some() {
-            *self.counted.borrow_mut() = n.counted;
+        if let Some(c) = n.counted {
+            if let Some(models) = c.as_ref().filter(|c| !c.reading).map(|c| c.speeds.len()).filter(|n| *n != self.keep.borrow().models) {
+                self.keep.borrow_mut().models = models;
+                self.save();
+            }
+            *self.counted.borrow_mut() = Some(c);
         }
         if before != (self.ready(), self.count(), self.cells(), self.any()) {
             self.settle();
@@ -545,6 +552,11 @@ impl Ui {
         }).unwrap_or_default()
     }
 
+    /// The notes' own line: they are unfolded with it.
+    fn unfolds(&self, h: Hit) -> bool {
+        matches!(h, Hit::Cell(i) if self.top().0.get(i).is_some_and(|p| (p.part, p.cell) == (Part::Notes, 0)))
+    }
+
     /// The conversation a row is of.
     fn whose(&self, h: Hit) -> Option<Who> {
         let Hit::Row(i) = h else { return None };
@@ -595,17 +607,20 @@ impl Ui {
     fn tip_of(&self, p: &Place) -> String {
         let counted = self.counted.borrow();
         let counted = counted.as_ref().and_then(|c| c.as_ref());
+        let rules = self.rules.borrow();
         match p.part {
-            Part::Speed => "Claude의 답이 1초에 몇 토큰씩 나오는지 (답 하나가 점 하나, 아주 짧은 답은 빼고)\r\n숫자는 마지막 답 5개의 가운데 값이고, 생각하는 시간도 들어 있어요\r\n답이 끝나야 기록되니 지금 나오는 답은 아직 없어요".into(),
+            Part::Speed => counted.map_or(String::new(), |c| c.speed_tip(p.cell, sys::now())),
             Part::System => self.system.borrow().as_ref().and_then(|s| Some(s.get(p.cell)?.tip.clone())).unwrap_or_default(),
-            Part::Limits => self.limits.borrow().as_ref().and_then(|s| Some(s.get(p.cell)?.tip.clone())).unwrap_or_default(),
-            Part::Today if counted.is_some_and(|c| c.reading) => "오늘 0시부터 쓴 토큰을 기록에서 세는 중이에요".into(),
-            Part::Today => counted.map_or(String::new(), |c| {
-                let mut all = vec!["오늘 0시부터 쓴 토큰. 캐시에서 다시 읽은 것도 들어 있어요".to_owned()];
-                all.push(format!("Claude {} (출력 {})", many(c.claude.all), many(c.claude.out)));
-                all.extend(c.codex.map(|u| format!("Codex {} (출력 {})", many(u.all), many(u.out))));
-                all.push("AGY와 OpenCode는 들어 있지 않아요".into());
-                all.join("\r\n")
+            Part::Today => counted.map_or(String::new(), Counted::today_tip),
+            Part::Rules => rules.as_ref().and_then(|r| Some(r.files.get(p.cell)?.tip.clone())).unwrap_or_default(),
+            Part::Notes => rules.as_ref().and_then(|r| r.notes.as_ref()).map_or(String::new(), |n| {
+                let lines = self.top().0.iter().filter(|p| p.part == Part::Notes).count();
+                match n.line(p.cell, lines) {
+                    Some((name, length)) if p.cell > 0 => format!("{name}  {}", size(length)),
+                    _ if !self.keep.borrow().notes => "Claude가 필요할 때만 읽는 메모예요 (누르면 하나씩 보여요)".into(),
+                    _ if lines > 1 => "Claude가 필요할 때만 읽는 메모예요 (누르면 접어요)".into(),
+                    _ => "펼칠 자리가 없어요. 창을 아래로 늘리면 보여요".into(),
+                }
             }),
         }
     }
@@ -626,6 +641,11 @@ impl Ui {
 
     fn click(&self, h: Hit) {
         match h {
+            Hit::Cell(_) if self.unfolds(h) => {
+                let n = self.keep.borrow().notes;
+                self.keep.borrow_mut().notes = !n;
+                self.changed();
+            }
             Hit::None | Hit::Cell(_) => {}
             Hit::Fold => {
                 let f = self.keep.borrow().folded;
@@ -676,7 +696,7 @@ impl Ui {
         const SIZE: usize = 2;
         const START: usize = 3;
         const END: usize = 4;
-        /// And one for each of `PARTS` from here on.
+        /// And one for each of `CHOICES` from here on.
         const PART: usize = 10;
         let k = self.keep.borrow().clone();
         let chosen = unsafe {
@@ -687,15 +707,12 @@ impl Ui {
             let line = || {
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
             };
-            for (i, p) in PARTS.into_iter().enumerate() {
-                // There is nothing to show without it.
-                let missing = p == Part::Limits && self.limits.borrow().as_ref().is_some_and(|l| l.is_empty());
+            for (i, p) in CHOICES.into_iter().enumerate() {
                 let text = match p {
-                    Part::Speed => w!("답 속도 보이기"),
+                    Part::Speed => w!("모델별 속도 보이기"),
                     Part::System => w!("PC 상태 보이기"),
-                    Part::Limits if missing => w!("사용 한도 보이기 (Headroom 기록이 없음)"),
-                    Part::Limits => w!("사용 한도 보이기"),
                     Part::Today => w!("오늘 쓴 토큰 보이기"),
+                    Part::Rules | Part::Notes => w!("규칙 파일 용량 보이기"),
                 };
                 add(PART + i, text, k.shows(p) && !k.folded);
             }
@@ -724,11 +741,11 @@ impl Ui {
             START => return start_up::set(!start_up::is_on()),
             END => return self.click(Hit::Close),
             _ => {
-                let Some(p) = chosen.checked_sub(PART).and_then(|i| PARTS.get(i)) else { return };
+                let Some(p) = chosen.checked_sub(PART).and_then(|i| CHOICES.get(i)) else { return };
                 let mut k = self.keep.borrow_mut();
                 if std::mem::take(&mut k.folded) {
                     // Put away none of them is seen: this one is wanted, and only this one.
-                    PARTS.iter().for_each(|o| *k.part(*o) = o == p);
+                    CHOICES.iter().for_each(|o| *k.part(*o) = o == p);
                 } else {
                     *k.part(*p) ^= true;
                 }
@@ -866,7 +883,7 @@ impl Ui {
             WM_LBUTTONDOWN => {
                 let (x, y) = inside();
                 let h = self.hit(x, y);
-                if let Hit::Cell(_) = h {
+                if matches!(h, Hit::Cell(_)) && !self.unfolds(h) {
                     // It has a hint and nothing to press: the window is taken hold of there, too.
                     let mut p = POINT::default();
                     unsafe {

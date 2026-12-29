@@ -21,8 +21,12 @@ pub struct Keep {
     /// Which of it is wanted at all.
     pub speed: bool,
     pub system: bool,
-    pub limits: bool,
     pub today: bool,
+    pub rules: bool,
+    /// The notes under the rules are unfolded.
+    pub notes: bool,
+    /// How many models were shown last: it opens with room for them.
+    pub models: usize,
 }
 
 pub const WIDTH: f32 = 340.;
@@ -30,7 +34,7 @@ pub const LEAST: (f32, f32) = (250., 140.);
 
 impl Default for Keep {
     fn default() -> Keep {
-        Keep { on_top: true, at: None, width: WIDTH, height: None, folded: false, speed: true, system: true, limits: true, today: true }
+        Keep { on_top: true, at: None, width: WIDTH, height: None, folded: false, speed: true, system: true, today: true, rules: true, notes: false, models: 1 }
     }
 }
 
@@ -43,8 +47,8 @@ impl Keep {
         match p {
             Part::Speed => &mut self.speed,
             Part::System => &mut self.system,
-            Part::Limits => &mut self.limits,
             Part::Today => &mut self.today,
+            Part::Rules | Part::Notes => &mut self.rules,
         }
     }
 
@@ -79,11 +83,11 @@ mod tests {
     fn what_was_kept_comes_back_and_a_broken_file_is_as_none() {
         let dir = std::env::temp_dir().join(format!("mine-context-keep-{}", std::process::id()));
         assert_eq!(Keep::load(&dir), Keep::default());
-        let k = Keep { on_top: false, at: Some((-1900, 24)), width: 412.5, height: Some(300.), folded: true, limits: false, ..Keep::default() };
+        let k = Keep { on_top: false, at: Some((-1900, 24)), width: 412.5, height: Some(300.), folded: true, today: false, notes: true, models: 3, ..Keep::default() };
         k.save(&dir);
         assert_eq!(Keep::load(&dir), k);
-        std::fs::write(file(&dir), "{\"beside\":true,\"width\":300}").unwrap();
-        // Of the first version, which could go with a terminal.
+        std::fs::write(file(&dir), "{\"beside\":true,\"limits\":false,\"width\":300}").unwrap();
+        // Of earlier versions, which could go with a terminal and showed limits.
         assert_eq!(Keep::load(&dir), Keep { width: 300., ..Keep::default() });
         std::fs::write(file(&dir), r#"{"at":[-2147483648,0],"width":1e30,"height":-5}"#).unwrap();
         assert_eq!(Keep::load(&dir), Keep { width: 4000., height: Some(140.), ..Keep::default() });

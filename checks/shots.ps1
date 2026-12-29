@@ -13,13 +13,10 @@ try {
     three = @(@('컨텍스트 현황 위젯', 'busy', 151000, 0, $o), @('마인챗', 'busy', 280967, 0, $o), @('마인터미널', 'idle', 63827, 12, $o))
     none = @()
   }
-  $codex = "$Out\home-three\.codex".ToLower()
-  $limits = @(@('claude', 'a', 'five_hour', 78, 1, 2.6), @('claude', 'a', 'weekly', 22, 1, 74), @('codex', $codex, 'five_hour', 12, 140, -1), @('codex', $codex, 'weekly', 19, 140, 146),
-    @('agy', 'b', 'five_hour', 99.8, 4, 0.4), @('agy', 'b', 'weekly', 13, 4, 140), @('opencode', 'o', 'five_hour', 0, 1, 4.2), @('opencode', 'o', 'weekly', 2, 1, 120), @('opencode', 'o', 'monthly', 6, 1, 170))
   foreach ($k in $sets.Keys) {
     $pids = @($sets[$k] | ForEach-Object { $d.Start("$env:SystemRoot\System32\cmd.exe", '/k') })
     New-Home "$Out\home-$k" $sets[$k] $pids
-    if ($k -eq 'three') { New-Records "$Out\home-$k" 40 $limits }
+    if ($k -eq 'three') { New-Records "$Out\home-$k" 40 @('claude', 'codex', 'agy', 'opencode'); New-Rules "$Out\home-$k" 21500 @(@('mine-chat-app.md', 14200), @('work-pc-mine-pipeline.md', 9800), @('mine-terminal-source.md', 9100), @('all-work-xhigh.md', 900)) }
     $p = $d.Start($Exe, "`"--data=$Out\data-$k`" `"--user=$Out\home-$k`"")
     $null = Wait-For { $d.Seen($d.Window($p)) }
     # Until the graphs have something in them.
@@ -35,6 +32,7 @@ try {
       foreach ($s in @(600, 560), @(250, 620), @(250, 330), @(340, 200)) { $d.Move($w, $r[0], $r[1], $s[0], $s[1]); Start-Sleep -Milliseconds 200; "wide $($d.Shot($w, "$Out\three-$($s[0])x$($s[1]).png"))" }
       $d.Move($w, $r[0], $r[1], $r[2] - $r[0], $r[3] - $r[1])
       $d.Click($w, 340 - 8 - 112, 18); Start-Sleep -Milliseconds 200; "folded $($d.Shot($w, "$Out\folded.png"))"; $d.Click($w, 340 - 8 - 112, 18)
+      $d.Click($w, 100, 36 + 96 + 88 + 28 + 36 + 12); Start-Sleep -Milliseconds 200; "notes $($d.Shot($w, "$Out\notes.png"))"
       $d.Click($w, 340 - 8 - 48, 18)
       if (Wait-For { $d.Popup($p, '#32768') -ne 0 } 3000) { "menu $($d.Shot($d.Popup($p, '#32768'), "$Out\menu.png"))" } else { 'no menu' }
     }

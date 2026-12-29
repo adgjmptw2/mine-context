@@ -1,19 +1,19 @@
-//! Reads all there is to show while the window can be seen, in threads of its own: the open conversations, this PC and
-//! the limits, and what was used today.
+//! Reads all there is to show while the window can be seen, in threads of its own: the open conversations, this PC, the
+//! rules, and what was used today.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::claude::{self, Log, Note, Settings};
 use crate::counts::{self, Counts};
 use crate::homes::{Home, Homes};
-use crate::limits::Limits;
 use crate::look::{Read, Row, Talk, heading, row};
 use crate::pc::Pc;
+use crate::rules;
 use crate::sys;
-use crate::top::{Cell, Counted, Limit, Part};
+use crate::top::{Cell, Counted, Part, Rules};
 
 const EVERY: Duration = Duration::from_secs(1);
 /// A log that is not there yet or cannot be read, and the settings.
@@ -39,18 +39,21 @@ struct Reader {
     logs: HashMap<(usize, String), Kept>,
     /// Each note as it was last read whole.
     notes: HashMap<PathBuf, Note>,
+    /// The homes and the folders the open ones work in, each once.
+    open: Vec<(PathBuf, String)>,
 }
 
 impl Reader {
     fn new(homes: Vec<Home>) -> Reader {
         let places = homes.into_iter().map(|home| Place { home, settings: Settings::parse("", ""), stamp: [None; 2], next: None }).collect();
-        Reader { places, logs: HashMap::new(), notes: HashMap::new() }
+        Reader { places, logs: HashMap::new(), notes: HashMap::new(), open: Vec::new() }
     }
 
     fn talks(&mut self, alive: impl Fn(u32, u64) -> bool) -> Vec<Talk> {
         let now = Instant::now();
         let mut talks = Vec::new();
         let mut notes = HashMap::new();
+        let mut folders: Vec<(PathBuf, String)> = Vec::new();
         for (i, p) in self.places.iter_mut().enumerate() {
             let Ok(files) = std::fs::read_dir(p.home.dir.join("sessions")) else { continue };
             for f in files.flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|e| e == "json")) {
@@ -62,6 +65,9 @@ impl Reader {
                     continue;
                 }
                 notes.insert(f, note.clone());
+                if !note.cwd.is_empty() && folders.iter().all(|(h, c)| (h, c) != (&p.home.dir, &note.cwd)) {
+                    folders.push((p.home.dir.clone(), note.cwd.clone()));
+                }
                 if p.next.is_none_or(|t| now >= t) {
                     p.refresh(now);
                 }
@@ -74,6 +80,9 @@ impl Reader {
             }
         }
         self.notes = notes;
+        // As they are read they have no order.
+        folders.sort();
+        self.open = folders;
         let open: Vec<&str> = talks.iter().map(|t| t.note.session.as_str()).collect();
         self.logs.retain(|(_, s), _| open.contains(&s.as_str()));
         // As they were opened: a row stays where it is.
@@ -138,8 +147,8 @@ pub struct Shown {
 pub struct News {
     pub talks: Option<Shown>,
     pub system: Option<Vec<Cell>>,
-    pub limits: Option<Vec<Limit>>,
-    /// None in it: neither Claude Code nor Codex keeps records here.
+    pub rules: Option<Rules>,
+    /// None in it: none of the AIs keeps records here.
     pub counted: Option<Option<Counted>>,
 }
 
@@ -150,12 +159,14 @@ pub struct Watch {
     seen: Mutex<Seen>,
     wake: Condvar,
     news: Mutex<News>,
+    /// Where the open conversations work: none before they were read.
+    open: Mutex<Option<Vec<(PathBuf, String)>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     pub talks: bool,
-    pub parts: [bool; 4],
+    pub parts: [bool; 5],
 }
 
 impl Seen {
@@ -174,10 +185,6 @@ fn put<T: Clone + PartialEq>(last: &mut Option<T>, new: T, to: &mut Option<T>) -
     other
 }
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
 impl Watch {
     /// `homes`: asked for in the reading threads, as a folder may be slow to answer. `tell`: called when there is
     /// something else to show.
@@ -190,7 +197,7 @@ impl Watch {
         let (own, t) = (w.clone(), tell.clone());
         std::thread::spawn(move || own.system(&*t));
         let (own, h, t) = (w.clone(), homes.clone(), tell.clone());
-        std::thread::spawn(move || own.limits(Limits::new(&h()), &*t));
+        std::thread::spawn(move || own.rules(rules::Reader::new(h()), &*t));
         let own = w.clone();
         std::thread::spawn(move || own.counts(Counts::new(&homes()), &*tell));
         w
@@ -214,7 +221,12 @@ impl Watch {
         let mut last = None;
         self.turns(|s| s.talks, || {
             let talks = reader.talks(|pid, from| sys::started(pid).is_some_and(|t| if from == 0 { sys::like_claude(pid) } else { t == from }));
-            let now = now();
+            let mut open = self.open.lock().unwrap();
+            if open.as_ref() != Some(&reader.open) {
+                *open = Some(reader.open.clone());
+            }
+            drop(open);
+            let now = sys::now();
             let shown = Shown { waits: false, heading: heading(&talks), rows: talks.iter().map(|t| row(t, now)).collect() };
             if put(&mut last, shown, &mut self.news.lock().unwrap().talks) {
                 tell();
@@ -235,13 +247,16 @@ impl Watch {
         });
     }
 
-    fn limits(&self, mut limits: Limits, tell: &dyn Fn()) {
+    fn rules(&self, mut reader: rules::Reader, tell: &dyn Fn()) {
         let mut last = None;
-        self.turns(|s| s.any(&[Part::Limits]), || {
-            if put(&mut last, limits.read(now()), &mut self.news.lock().unwrap().limits) {
+        self.turns(|s| s.any(&[Part::Rules]), || {
+            // Which of them are read goes by where the conversations work: it is known in a moment.
+            let Some(open) = self.open.lock().unwrap().clone() else { return Duration::from_millis(20) };
+            let new = reader.read(&open);
+            if put(&mut last, new, &mut self.news.lock().unwrap().rules) {
                 tell();
             }
-            SELDOM
+            rules::EVERY
         });
     }
 
@@ -253,10 +268,10 @@ impl Watch {
         }
         self.turns(|s| s.any(&[Part::Speed, Part::Today]), || {
             let day = sys::midnight();
-            let mut c = counts.read(day);
+            let mut c = counts.read(day, sys::now());
             // It took until after midnight.
             if sys::midnight() != day {
-                c = counts.read(sys::midnight());
+                c = counts.read(sys::midnight(), sys::now());
             }
             if put(&mut last, c, &mut self.news.lock().unwrap().counted) {
                 tell();

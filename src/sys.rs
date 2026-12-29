@@ -112,6 +112,11 @@ pub fn window_above(pid: u32, since: u64) -> Option<HWND> {
     None
 }
 
+/// In ms since 1970.
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 /// When this day began here (ms since 1970).
 pub fn midnight() -> u64 {
     let (mut utc, mut at) = (SYSTEMTIME::default(), FILETIME::default());

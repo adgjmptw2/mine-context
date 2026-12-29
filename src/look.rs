@@ -87,15 +87,18 @@ pub fn ago(since: u64, now: u64) -> String {
     }
 }
 
-/// How long until `then`: "3일 2시간", and shorter "3일".
-pub fn until(then: u64, now: u64) -> [String; 2] {
-    // The minute that has begun is one.
-    let m = then.saturating_sub(now).div_ceil(60_000).max(1);
-    let two = |a: u64, a_is: &str, b: u64, b_is: &str| [if b > 0 { format!("{a}{a_is} {b}{b_is}") } else { format!("{a}{a_is}") }, format!("{a}{a_is}")];
-    match m {
-        0..60 => [format!("{m}분"), format!("{m}분")],
-        60..1440 => two(m / 60, "시간", m % 60, "분"),
-        _ => two(m / 1440, "일", m % 1440 / 60, "시간"),
+/// 5778 as "5,778".
+pub fn commas(n: u64) -> String {
+    let s = n.to_string();
+    s.bytes().enumerate().flat_map(|(i, b)| [(i > 0 && (s.len() - i) % 3 == 0).then_some(','), Some(b as char)]).flatten().collect()
+}
+
+/// A file's length as Explorer has it: "46.9 KB".
+pub fn size(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.),
     }
 }
 
@@ -228,10 +231,12 @@ mod tests {
         for (s, t) in [(0, "방금"), (59, "방금"), (60, "1분 전"), (3599, "59분 전"), (3600, "1시간 전"), (86_400, "1일 전")] {
             assert_eq!(ago(NOW - s * 1000, NOW), t);
         }
-        for (m, l, s) in [(1, "1분", "1분"), (59, "59분", "59분"), (60, "1시간", "1시간"), (155, "2시간 35분", "2시간"), (1440, "1일", "1일"), (4445, "3일 2시간", "3일")] {
-            assert_eq!(until(NOW + m * 60_000, NOW), [l, s]);
+        for (n, s) in [(0, "0"), (999, "999"), (5778, "5,778"), (25_000, "25,000"), (1_234_567, "1,234,567")] {
+            assert_eq!(commas(n), s);
         }
-        assert_eq!(until(NOW - 5, NOW)[0], "1분");
+        for (n, s) in [(0, "0 B"), (1023, "1023 B"), (47_999, "46.9 KB"), (3 << 20, "3.0 MB")] {
+            assert_eq!(size(n), s);
+        }
         for (n, s) in [(0, "0"), (999, "999"), (1000, "1K"), (9_950, "9.9K"), (246_953, "246K"), (1_532_808, "1.5M"), (153_166_761, "153M"), (1_250_000_000, "1.2B")] {
             assert_eq!(many(n), s);
         }

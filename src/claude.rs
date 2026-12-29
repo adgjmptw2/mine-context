@@ -73,8 +73,7 @@ pub fn note(text: &str) -> Option<Note> {
 pub fn log_of(home: &Path, session: &str, cwd: &str) -> Option<PathBuf> {
     let projects = home.join("projects");
     let file = format!("{session}.jsonl");
-    let folder: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let at = projects.join(folder).join(&file);
+    let at = projects.join(crate::rules::folder(cwd)).join(&file);
     if at.is_file() {
         return Some(at);
     }

@@ -7,8 +7,8 @@ $Exe = (Resolve-Path $Exe).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "mine-context-cost-$PID"
 $d = New-Object Desk
 try {
-  $only = { param($p) '{' + ((@('speed', 'system', 'limits', 'today') | Where-Object { $_ -notin $p } | ForEach-Object { "`"$_`":false" }) -join ',') + '}' }
-  $sets = [ordered]@{ all = '{}'; none = (& $only @()); pc = (& $only @('system')); limits = (& $only @('limits')); counts = (& $only @('speed', 'today')) }
+  $only = { param($p) '{' + ((@('speed', 'system', 'today', 'rules') | Where-Object { $_ -notin $p } | ForEach-Object { "`"$_`":false" }) -join ',') + '}' }
+  $sets = [ordered]@{ all = '{}'; none = (& $only @()); pc = (& $only @('system')); rules = (& $only @('rules')); counts = (& $only @('speed', 'today')) }
   $run = foreach ($k in $sets.Keys) {
     $a = "$tmp\$($k -replace ' ')"; [void][IO.Directory]::CreateDirectory($a); [IO.File]::WriteAllText("$a\settings.json", $sets[$k])
     @{ name = $k; q = Get-Process -Id ($d.Start($Exe, "`"--data=$a`"")) }

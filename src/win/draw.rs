@@ -13,7 +13,7 @@ use windows_numerics::Vector2;
 use super::*;
 use crate::counts::DRAWN;
 use crate::look::Tone;
-use crate::top::{Graph, Speed};
+use crate::top::{Graph, Notes, Rule, Speed};
 
 fn tint(t: Tone) -> u32 {
     match t {
@@ -254,41 +254,96 @@ impl Ui {
     }
 
     fn draw_top(&self, p: &Paint, places: &[Place], w: f32, hair: f32, only: &D2D_RECT_F) {
-        let (system, limits, counted) = (self.system.borrow(), self.limits.borrow(), self.counted.borrow());
+        let (system, rules, counted) = (self.system.borrow(), self.rules.borrow(), self.counted.borrow());
         let counted = counted.as_ref().and_then(|c| c.as_ref());
-        for q in places {
+        let notes = places.iter().filter(|q| q.part == Part::Notes).count();
+        // At the window's edges as far in as the rows; between two of them less.
+        let within = |q: &Place| area(q.l + if q.l > 0. { 10. } else { PAD }, HEAD + q.t, q.r - if q.r < w { 10. } else { PAD }, HEAD + q.b);
+        // All of the speeds have their unit, or none: if there is room beside the longest of them.
+        let long = |t: &str, f: &IDWriteTextFormat| self.text(t, f, 1000.).map_or(0., |t| t.1);
+        let unit = places.iter().filter(|q| q.part == Part::Speed).filter_map(|q| Some((within(q), counted?.speeds.get(q.cell)?))).all(|(a, s)| {
+            let f = &self.fonts;
+            long(&s.now.to_string(), &f.title) + long(UNIT, &f.model) + long(&s.name[0], &f.small).min(long(&s.name[1], &f.small)) + 9. <= a.right - a.left
+        });
+        for (n, q) in places.iter().enumerate() {
             let a = area(q.l, HEAD + q.t, q.r, HEAD + q.b);
             if a.right <= only.left || a.left >= only.right || a.bottom <= only.top || a.top >= only.bottom {
                 continue;
             }
+            let over = self.hot.get() == Hit::Cell(n) && self.unfolds(Hit::Cell(n));
+            if over {
+                self.fill(p, a, OVER);
+            }
             if q.l > 0. {
                 self.fill(p, area(a.left, a.top, a.left + hair, a.bottom), LINE);
             }
-            // Its own line under it: it may be the only one that is drawn.
-            self.fill(p, area(a.left, a.bottom - hair, a.right, a.bottom), LINE);
-            // At the window's edges as far in as the rows; between two of them less.
-            let i = area(q.l + if q.l > 0. { 10. } else { PAD }, a.top, q.r - if q.r < w { 10. } else { PAD }, a.bottom);
+            // Its own line under it: it may be the only one that is drawn. The notes belong together.
+            if q.part != Part::Notes || q.cell + 1 == notes {
+                self.fill(p, area(a.left, a.bottom - hair, a.right, a.bottom), LINE);
+            }
+            let i = within(q);
             match q.part {
-                Part::Speed => counted.and_then(|c| Some((c, c.speed.as_ref()?))).into_iter().for_each(|(c, s)| self.draw_speed(p, c, s, i)),
+                Part::Speed => match counted.and_then(|c| c.speeds.get(q.cell)) {
+                    Some(s) => self.draw_speed(p, s, unit, i),
+                    None if q.cell == 0 => {
+                        self.write(p, "답 속도 읽는 중", &self.fonts.small, SUB, i.left, i.top + 14., i.right - i.left, false);
+                    }
+                    None => {}
+                },
                 Part::System => system.as_ref().and_then(|s| s.get(q.cell)).into_iter().for_each(|c| self.draw_cell(p, c, i)),
-                Part::Limits => limits.as_ref().and_then(|l| l.get(q.cell)).into_iter().for_each(|l| self.draw_limit(p, l, i)),
                 Part::Today => counted.into_iter().for_each(|c| self.draw_today(p, c, i)),
+                Part::Rules => rules.as_ref().and_then(|r| r.files.get(q.cell)).into_iter().for_each(|r| self.draw_rule(p, r, i)),
+                Part::Notes => rules.as_ref().and_then(|r| r.notes.as_ref()).into_iter().for_each(|n| self.draw_note(p, n, q.cell, notes, over, i)),
             }
         }
     }
 
-    fn draw_speed(&self, p: &Paint, c: &Counted, s: &Speed, a: D2D_RECT_F) {
+    fn draw_speed(&self, p: &Paint, s: &Speed, unit: bool, a: D2D_RECT_F) {
         let (f, y, wide) = (&self.fonts, a.top + 14., a.right - a.left);
-        let x = a.left + self.write(p, "답 속도", &f.small, SUB, a.left, y, wide, false) + 6.;
-        let now = if s.now > 0 { format!("{} tok/s", s.now) } else { "–".into() };
-        let used = x - a.left + self.write(p, &now, &f.title, TEXT, x, y, a.right - x, false) + 10.;
-        let best = format!("오늘 최고 {}", s.best);
-        let says = if c.reading { "기록 읽는 중" } else if s.each.is_empty() { "오늘 잰 답 없음" } else { &best };
-        self.write(p, says, &f.small, SUB, a.right, y, wide - used, true);
+        // One that is not in use now steps back.
+        let (number, color) = if s.old { (SUB, SUB) } else { (TEXT, CALM) };
+        let mut right = a.right;
+        if unit {
+            right -= self.write(p, UNIT, &f.model, SUB, right, y, wide, true) + 3.;
+        }
+        right -= self.write(p, &s.now.to_string(), &f.title, number, right, y, wide, true) + 6.;
+        self.write_fit(p, &[&s.name[0], &s.name[1]], &f.small, SUB, a.left, y, right - a.left, false);
+        let best = self.write(p, &format!("최고 {}", s.best), &f.model, SUB, a.right, a.top + 34., wide, true);
         // As high as the fastest of those drawn.
         let most = s.each.iter().copied().fold(1., f32::max);
         let points: Vec<f32> = s.each.iter().map(|v| v / most).collect();
-        self.line(p, area(a.left, a.top + 26., a.right, a.bottom - 7.), &points, DRAWN, CALM);
+        if wide - best >= 30. {
+            self.line(p, area(a.left, a.top + 25., a.right - best - 8., a.bottom - 7.), &points, DRAWN, color);
+        }
+    }
+
+    fn draw_rule(&self, p: &Paint, r: &Rule, a: D2D_RECT_F) {
+        let (f, y, wide, color) = (&self.fonts, a.top + 13., a.right - a.left, tint(r.tone));
+        let mut right = a.right - self.write(p, &format!("{}%", r.percent), &f.title, if r.tone == Tone::Calm { TEXT } else { color }, a.right, y, wide, true) - 8.;
+        let own = self.text(&r.name, &f.small, 1000.).map_or(0., |t| t.1);
+        // The name first; what is left of the room is its length's, if that is enough for it.
+        let room = right - a.left - own.min(right - a.left) - 10.;
+        if self.text(&r.value[1], &f.small, 1000.).is_some_and(|t| t.1 <= room) {
+            right -= self.write_fit(p, &[&r.value[0], &r.value[1]], &f.small, SUB, right, y, room, true) + 10.;
+        }
+        self.write(p, &r.name, &f.small, TEXT, a.left, y, right - a.left, false);
+        self.bar(p, area(a.left, a.top + 24., a.right, a.top + 27.), r.fill, color);
+    }
+
+    /// Line `i` of `lines` of the notes: the first tells of all of them.
+    fn draw_note(&self, p: &Paint, n: &Notes, i: usize, lines: usize, over: bool, a: D2D_RECT_F) {
+        let (f, y) = (&self.fonts, (a.top + a.bottom) / 2.);
+        let c = if over { TEXT } else { SUB };
+        let (name, length, left, right) = match n.line(i, lines) {
+            Some((name, length)) if i > 0 => (name, length, a.left + 10., a.right),
+            _ => {
+                let icon = if self.keep.borrow().notes { "\u{E70E}" } else { "\u{E70D}" };
+                let used = self.write(p, icon, &f.arrow, c, a.right, y + 1., 20., true);
+                (format!("메모 {}개", n.each.len()), n.size(), a.left, a.right - used - 8.)
+            }
+        };
+        let used = self.write(p, &size(length), &f.small, c, right, y, right - left, true);
+        self.write(p, &name, &f.small, c, left, y, right - left - used - 8., false);
     }
 
     fn draw_cell(&self, p: &Paint, c: &PcCell, a: D2D_RECT_F) {
@@ -313,29 +368,6 @@ impl Ui {
         }
     }
 
-    fn draw_limit(&self, p: &Paint, l: &Limit, a: D2D_RECT_F) {
-        let (f, tone) = (&self.fonts, l.tone());
-        let wide = a.right - a.left;
-        let [long, short] = l.numbers();
-        let number = if l.old.is_some() { SUB } else if tone == Tone::Calm { TEXT } else { tint(tone) };
-        let name = self.text(&l.name, &f.small, 1000.).map_or(0., |t| t.1);
-        let used = self.write_fit(p, &[&long, &short], &f.title, number, a.right, a.top + 14., (wide - name - 6.).max(40.), true);
-        self.write(p, &l.name, &f.small, SUB, a.left, a.top + 14., wide - used - 6., false);
-        let n = l.spans.len() as f32;
-        let one = (wide - (n - 1.) * 6.) / n;
-        for (i, s) in l.spans.iter().enumerate() {
-            let x = a.left + i as f32 * (one + 6.);
-            let c = if s.old || l.old.is_some() { SUB } else { tint(s.tone) };
-            self.bar(p, area(x, a.top + 25., x + one, a.top + 28.), s.percent.unwrap_or(0) as f32 / 100., c);
-            if l.old.is_none() {
-                self.write_fit(p, &[&s.left[0], &s.left[1]], &f.model, SUB, x, a.top + 38., one, false);
-            }
-        }
-        if let Some(old) = &l.old {
-            self.write(p, old, &f.model, SUB, a.left, a.top + 38., wide, false);
-        }
-    }
-
     fn draw_today(&self, p: &Paint, c: &Counted, a: D2D_RECT_F) {
         let (f, y) = (&self.fonts, (a.top + a.bottom) / 2.);
         let mut x = a.left + self.write(p, "오늘 토큰", &f.small, SUB, a.left, y, a.right - a.left, false) + 6.;
@@ -343,18 +375,18 @@ impl Ui {
             self.write(p, "세는 중", &f.small, SUB, x, y, a.right - x, false);
             return;
         }
-        let codex = c.codex.unwrap_or_default();
-        x += self.write(p, &many(c.claude.all + codex.all), &f.title, TEXT, x, y, a.right - x, false) + 6.;
-        x += self.write(p, &format!("출력 {}", many(c.claude.out + codex.out)), &f.small, SUB, x, y, a.right - x, false) + 12.;
-        let own = [("Claude", c.claude), ("Codex", codex)].iter().filter(|(_, u)| u.all > 0).map(|(n, u)| format!("{n} {}", many(u.all))).collect::<Vec<_>>();
-        // Only one of them: it is all there is. No room: its hint has it.
-        if let ([_, codex], true) = (own.as_slice(), a.right - x > 60.) {
-            let both = own.join(" · ");
-            if self.text(&both, &f.small, 1000.).is_some_and(|t| t.1 <= a.right - x) {
-                self.write(p, &both, &f.small, SUB, a.right, y, a.right - x, true);
-            } else if self.text(codex, &f.small, 1000.).is_some_and(|t| t.1 <= a.right - x) {
-                self.write(p, codex, &f.small, SUB, a.right, y, a.right - x, true);
-            }
+        let all = c.today.iter().fold((0u64, 0u64), |a, (_, u)| (a.0.saturating_add(u.all), a.1.saturating_add(u.out)));
+        x += self.write(p, &many(all.0), &f.title, TEXT, x, y, a.right - x, false) + 10.;
+        // Only one of them: it is all there is.
+        if c.today.len() < 2 {
+            self.write(p, &format!("출력 {}", many(all.1)), &f.small, SUB, x, y, a.right - x, false);
+            return;
+        }
+        // As many as there is room for, those that used most first; its hint has all of them.
+        let own: Vec<String> = c.today.iter().map(|(by, u)| format!("{} {}", by.name(), many(u.all))).collect();
+        let says: Vec<String> = (1..=own.len()).rev().map(|n| own[..n].join(" · ") + &if n < own.len() { format!(" · 외 {}", own.len() - n) } else { String::new() }).collect();
+        if let Some(s) = says.iter().find(|s| self.text(s, &f.small, 1000.).is_some_and(|t| t.1 <= a.right - x)) {
+            self.write(p, s, &f.small, SUB, a.right, y, a.right - x, true);
         }
     }
 }

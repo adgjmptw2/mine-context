@@ -75,28 +75,69 @@ function New-Home([string] $Dir, [object[]] $Talks, [int[]] $Pids) {
   }
 }
 
-# What the AIs keep of today in such a folder: answers of Claude's (one a minute, up to now), Codex's count, and Headroom's
-# limits. $Limits: vendor, account, window, percent, minutes since it was measured, hours left.
-function New-Records([string] $Dir, [int] $Answers, [object[]] $Limits) {
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+// Databases as AGY and OpenCode keep them, made with the library Windows has.
+public class Base {
+  [DllImport("winsqlite3.dll")] static extern int sqlite3_open_v2(byte[] name, out IntPtr db, int flags, IntPtr v);
+  [DllImport("winsqlite3.dll")] static extern int sqlite3_exec(IntPtr db, byte[] sql, IntPtr f, IntPtr a, IntPtr e);
+  [DllImport("winsqlite3.dll")] static extern int sqlite3_close(IntPtr db);
+  static byte[] Utf(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
+  public static void Do(string path, string sql) { IntPtr db; if (sqlite3_open_v2(Utf(path), out db, 6, IntPtr.Zero) != 0) throw new Exception("open"); int r = sqlite3_exec(db, Utf(sql), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); sqlite3_close(db); if (r != 0) throw new Exception("sql " + r); }
+  static void Num(List<byte> to, ulong n) { while (n > 127) { to.Add((byte)(n | 128)); n >>= 7; } to.Add((byte)n); }
+  static byte[] I(int f, long v) { var b = new List<byte>(); Num(b, (ulong)f << 3); Num(b, (ulong)v); return b.ToArray(); }
+  static byte[] B(int f, params byte[][] parts) { var all = new List<byte>(); foreach (var p in parts) all.AddRange(p); var b = new List<byte>(); Num(b, (ulong)f << 3 | 2); Num(b, (ulong)all.Count); b.AddRange(all); return b.ToArray(); }
+  static string Hex(byte[] b) { return BitConverter.ToString(b).Replace("-", ""); }
+  // One answer of AGY's.
+  public static string Agy(int i, long at, int written, int seconds) {
+    byte[] g = B(1, B(4, I(2, 1000), I(3, written), I(5, 60000)), B(11, I(1, 1)), B(12, I(1, seconds - 1)), B(19, Encoding.UTF8.GetBytes("gemini-4-neon")), B(21, Encoding.UTF8.GetBytes("Gemini Neon (High)")));
+    var whole = new List<byte>(g); whole.AddRange(B(2, new byte[] { (byte)i }));
+    return "insert into gen_metadata values(" + i + ", x'" + Hex(whole.ToArray()) + "', 0); insert into steps values(" + i + ", 15, x'" + Hex(B(8, I(1, at / 1000))) + "');";
+  }
+}
+'@
+
+# What the AIs keep of today in such a folder: `$Answers` of each of `$Of` (claude, codex, agy, opencode), up to now.
+function New-Records([string] $Dir, [int] $Answers, [string[]] $Of) {
   $utf = New-Object Text.UTF8Encoding $false
   $now = [DateTime]::UtcNow; $iso = { param($t) $t.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'") }
-  $lines = for ($i = $Answers; $i -gt 0; $i--) {
-    $t = $now.AddSeconds(-20 * $i); $out = 800 + 300 * [Math]::Sin($i) + 9 * ($i % 7)
-    '{"type":"user","message":{"role":"user","content":"x"},"timestamp":"' + (& $iso $t) + '"}'
-    '{"type":"assistant","timestamp":"' + (& $iso $t.AddSeconds(8)) + '","message":{"id":"m' + $i + '","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":200000,"output_tokens":' + [int] $out + '}}}'
-  }
-  if ($Answers) {
+  $ms = { param($t) [long] ($t - (New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc))).TotalMilliseconds }
+  $n = @($Answers..1 | ForEach-Object { @{ i = $Answers - $_; from = $now.AddSeconds(-20 * $_); out = [int] (800 + 300 * [Math]::Sin($_) + 9 * ($_ % 7)) } })
+  if ($Of -contains 'claude') {
     [void][IO.Directory]::CreateDirectory("$Dir\.claude\projects\C--other")
-    [IO.File]::WriteAllText("$Dir\.claude\projects\C--other\today.jsonl", ($lines -join "`n") + "`n", $utf)
-    $c = "$Dir\.codex\sessions\$([DateTime]::Now.ToString('yyyy\\MM\\dd'))"; [void][IO.Directory]::CreateDirectory($c)
-    [IO.File]::WriteAllText("$c\r.jsonl", '{"timestamp":"' + (& $iso $now) + '","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2276025,"output_tokens":246953}}}}' + "`n", $utf)
+    $l = foreach ($a in $n) {
+      '{"type":"user","message":{"role":"user","content":"x"},"timestamp":"' + (& $iso $a.from) + '"}'
+      '{"type":"assistant","effort":"xhigh","timestamp":"' + (& $iso $a.from.AddSeconds(8)) + '","message":{"id":"m' + $a.i + '","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":200000,"output_tokens":' + $a.out + '}}}'
+    }
+    [IO.File]::WriteAllText("$Dir\.claude\projects\C--other\today.jsonl", ($l -join "`n") + "`n", $utf)
   }
-  if ($Limits) {
-    [void][IO.Directory]::CreateDirectory("$Dir\.headroom")
-    $ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $all = @{}
-    foreach ($l in $Limits) { $all["$($l[0])|$($l[1])|$($l[2])"] = @{ t = $ms - 60000 * $l[4]; vendor = $l[0]; account = $l[1]; window = $l[2]; used_percent = $l[3]; resets_at = [long] ($ms / 1000 + 3600 * $l[5]) } }
-    [IO.File]::WriteAllText("$Dir\.headroom\latest.json", (ConvertTo-Json @{ samples = $all } -Depth 5), $utf)
+  if ($Of -contains 'codex') {
+    $c = "$Dir\.codex\sessions\$([DateTime]::Now.ToString('yyyy\\MM\\dd'))"; [void][IO.Directory]::CreateDirectory($c); $all = 0; $written = 0
+    $l = foreach ($a in $n) {
+      $t = & $iso $a.from; $e = & $iso $a.from.AddSeconds(18); $all += 57000; $written += $a.out
+      '{"timestamp":"' + $t + '","type":"event_msg","payload":{"type":"task_started"}}'
+      '{"timestamp":"' + $t + '","type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"xhigh"}}'
+      '{"timestamp":"' + $e + '","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":' + $all + ',"output_tokens":' + $written + '}}}}'
+      '{"timestamp":"' + $e + '","type":"event_msg","payload":{"type":"task_complete","duration_ms":18000}}'
+    }
+    [IO.File]::WriteAllText("$c\r.jsonl", ($l -join "`n") + "`n", $utf)
   }
+  if ($Of -contains 'agy') {
+    $c = "$Dir\.gemini\antigravity-cli\conversations"; [void][IO.Directory]::CreateDirectory($c)
+    # Long ago: it steps back.
+    [Base]::Do("$c\a.db", 'create table gen_metadata(idx integer primary key, data blob, size integer); create table steps(idx integer primary key, step_type integer, metadata blob);' + (($n | ForEach-Object { [Base]::Agy($_.i, (& $ms $_.from.AddMinutes(-40)), $_.out, 11) }) -join ''))
+  }
+  if ($Of -contains 'opencode') {
+    $c = "$Dir\.local\share\opencode"; [void][IO.Directory]::CreateDirectory($c)
+    [Base]::Do("$c\opencode.db", 'create table session_message(id text primary key, type text, time_created integer, data text);' + (($n | ForEach-Object { $f = & $ms $_.from; "insert into session_message values('$($_.i)', 'assistant', $f, '{`"time`":{`"created`":$f,`"streamed`":$($f + 7000)},`"model`":{`"id`":`"deepseek-v4.1-flash`",`"variant`":`"low`"},`"tokens`":{`"input`":9000,`"output`":$($_.out),`"reasoning`":0,`"cache`":{`"read`":256,`"write`":0}}}');" }) -join ''))
+  }
+}
+
+# The list of notes of the conversations in C:\work, so many bytes long, and the notes themselves: name, bytes.
+function New-Rules([string] $Dir, [int] $Size, [object[]] $Notes) {
+  $c = "$Dir\.claude\projects\C--work\memory"; [void][IO.Directory]::CreateDirectory($c)
+  [IO.File]::WriteAllText("$c\MEMORY.md", 'x' * $Size)
+  foreach ($n in $Notes) { [IO.File]::WriteAllText("$c\$($n[0])", 'x' * $n[1]) }
 }
 
 function Wait-For([scriptblock] $Until, [int] $Ms = 5000) {

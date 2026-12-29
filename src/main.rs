@@ -1,19 +1,21 @@
-//! Mine Context: how full the context of each open Claude Code conversation is, and over it how this PC and the AIs'
-//! limits do, in a small window of its own.
+//! Mine Context: how full the context of each open Claude Code conversation is, and over it how fast the AIs answer, how
+//! this PC does and how full their rules are, in a small window of its own.
 //!
 //! `--data=<folder>`: where its settings are (its own window, next to another one's). `--user=<folder>`: whose
-//! conversations (a folder with `.claude`, `.codex` and `.headroom` in it). Both are for tests.
+//! conversations (a folder with `.claude`, `.codex` and so on in it). Both are for tests.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod bases;
 mod claude;
 mod counts;
 mod dock;
 mod follow;
 mod homes;
 mod keep;
-mod limits;
 mod look;
 mod pc;
+mod rules;
+mod sql;
 mod start_up;
 mod sys;
 mod top;
@@ -52,7 +54,7 @@ fn main() {
     }
     let all = move || match (&whose, env("USERPROFILE")) {
         (Some(u), _) => homes(u, Named::default()),
-        (None, Some(u)) => homes(&u, Named { claude: env("CLAUDE_CONFIG_DIR"), codex: env("CODEX_HOME"), headroom: env("HEADROOM_HOME"), local: env("LOCALAPPDATA") }),
+        (None, Some(u)) => homes(&u, Named { claude: env("CLAUDE_CONFIG_DIR"), codex: env("CODEX_HOME"), headroom: env("HEADROOM_HOME"), local: env("LOCALAPPDATA"), share: env("XDG_DATA_HOME") }),
         (None, None) => Homes::default(),
     };
     let data = given.or_else(|| env("LOCALAPPDATA").map(|d| d.join("Mine Context"))).unwrap_or_else(|| std::env::temp_dir().join("Mine Context"));
