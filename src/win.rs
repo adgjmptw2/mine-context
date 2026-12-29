@@ -290,8 +290,10 @@ impl Ui {
             let there: Vec<Part> = self.top().0.iter().map(|p| p.part).collect();
             let known = |p| match p {
                 Part::System => self.system.borrow().is_some(),
-                Part::Limits => self.limits.borrow().as_ref().is_some_and(|l| !l.is_empty()),
-                _ => self.counted.borrow().as_ref().is_some_and(|c| c.is_some()),
+                // Accounts come and go, and to look costs next to nothing.
+                Part::Limits => false,
+                Part::Speed => matches!(&*self.counted.borrow(), Some(Some(c)) if c.speed.is_some()),
+                Part::Today => matches!(&*self.counted.borrow(), Some(Some(_))),
             };
             w.seen(Seen { talks: is, parts: PARTS.map(|p| is && !k.folded && k.shows(p) && (there.contains(&p) || !known(p))) });
         }
@@ -320,9 +322,9 @@ impl Ui {
         self.keep.borrow().save(&self.data);
     }
 
-    /// On another virtual desktop nobody sees it.
+    /// On another virtual desktop nobody sees it. Before it was ever there it is about to be.
     fn visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() && !sys::cloaked(self.hwnd) }
+        self.placed.get().is_none() || unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() && !sys::cloaked(self.hwnd) }
     }
 
     // ---- where it is ----
@@ -349,9 +351,13 @@ impl Ui {
         })
     }
 
-    /// Whether there is anything to put away or to unfold. What is put away is not read: it is taken to be there.
+    /// Whether there is anything to put away or to unfold. What is put away is not read: it is
+    /// taken to be there.
     fn any(&self) -> bool {
         let k = self.keep.borrow();
+        if k.folded {
+            return PARTS.into_iter().any(|p| k.shows(p));
+        }
         let counted = self.counted.borrow();
         let none = |p| match p {
             Part::System => false,
@@ -365,7 +371,8 @@ impl Ui {
     /// enough for that much.
     fn top(&self) -> (Vec<Place>, f32) {
         let (w, h) = self.size();
-        lay(w, h - HEAD - if self.count() == 0 { NONE - 8. } else { HEADING + self.count().min(2) as f32 * ROW }, self.cells())
+        // A little more than there is: its height was rounded to whole pixels.
+        lay(w, h - HEAD + 1. - if self.count() == 0 { NONE } else { HEADING + self.count().min(2) as f32 * ROW + FOOT }, self.cells())
     }
 
     /// How high it would be with all of it in sight.
@@ -455,7 +462,7 @@ impl Ui {
 
     fn news(&self) {
         let Some(n) = self.watch.borrow().as_ref().map(|w| w.take()) else { return };
-        let before = (self.ready(), self.count(), self.cells());
+        let before = (self.ready(), self.count(), self.cells(), self.any());
         let new = [n.counted.is_some(), n.system.is_some(), n.limits.is_some(), n.counted.is_some()];
         let talks = n.talks.is_some();
         if n.talks.is_some() {
@@ -470,7 +477,7 @@ impl Ui {
         if n.counted.is_some() {
             *self.counted.borrow_mut() = n.counted;
         }
-        if before != (self.ready(), self.count(), self.cells()) {
+        if before != (self.ready(), self.count(), self.cells(), self.any()) {
             self.settle();
             self.redraw();
             self.watching(self.visible());
@@ -589,9 +596,10 @@ impl Ui {
         let counted = self.counted.borrow();
         let counted = counted.as_ref().and_then(|c| c.as_ref());
         match p.part {
-            Part::Speed => "Claude의 답이 1초에 몇 토큰씩 나오는지 (답 하나가 점 하나)\r\n숫자는 마지막 답 5개의 가운데 값이고, 생각하는 시간도 들어 있어요\r\n답이 끝나야 기록되니 지금 나오는 답은 아직 없어요".into(),
+            Part::Speed => "Claude의 답이 1초에 몇 토큰씩 나오는지 (답 하나가 점 하나, 아주 짧은 답은 빼고)\r\n숫자는 마지막 답 5개의 가운데 값이고, 생각하는 시간도 들어 있어요\r\n답이 끝나야 기록되니 지금 나오는 답은 아직 없어요".into(),
             Part::System => self.system.borrow().as_ref().and_then(|s| Some(s.get(p.cell)?.tip.clone())).unwrap_or_default(),
             Part::Limits => self.limits.borrow().as_ref().and_then(|s| Some(s.get(p.cell)?.tip.clone())).unwrap_or_default(),
+            Part::Today if counted.is_some_and(|c| c.reading) => "오늘 0시부터 쓴 토큰을 기록에서 세는 중이에요".into(),
             Part::Today => counted.map_or(String::new(), |c| {
                 let mut all = vec!["오늘 0시부터 쓴 토큰. 캐시에서 다시 읽은 것도 들어 있어요".to_owned()];
                 all.push(format!("Claude {} (출력 {})", many(c.claude.all), many(c.claude.out)));

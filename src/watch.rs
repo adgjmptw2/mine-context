@@ -252,7 +252,12 @@ impl Watch {
             tell();
         }
         self.turns(|s| s.any(&[Part::Speed, Part::Today]), || {
-            let c = counts.read(sys::midnight());
+            let day = sys::midnight();
+            let mut c = counts.read(day);
+            // It took until after midnight.
+            if sys::midnight() != day {
+                c = counts.read(sys::midnight());
+            }
             if put(&mut last, c, &mut self.news.lock().unwrap().counted) {
                 tell();
             }

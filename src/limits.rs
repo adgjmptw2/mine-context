@@ -12,6 +12,8 @@ use crate::homes::{Homes, one};
 use crate::look::{Tone, ago, until};
 use crate::top::{Limit, Span};
 
+/// Several kinds of models are measured at once: one measured this much earlier is not any more.
+const AT_ONCE: u64 = 5 * MINUTE;
 /// How often the file is looked at.
 const EVERY: Duration = Duration::from_secs(10);
 const MINUTE: u64 = 60_000;
@@ -75,7 +77,7 @@ impl Limits {
 
     fn look(&mut self) {
         let Some(dir) = self.dirs.iter().find(|d| d.join("latest.json").is_file()) else {
-            (self.samples, self.stamp) = (Vec::new(), None);
+            (self.samples, self.logins, self.stamp) = (Vec::new(), BTreeMap::new(), None);
             return;
         };
         let files = [dir.join("latest.json"), dir.join("state.json")];
@@ -118,7 +120,6 @@ impl Limits {
         for (vendor, title) in VENDORS {
             let accounts = self.accounts(vendor);
             let many = accounts.len() > 1;
-            let known = vendor == "claude" || vendor == "agy";
             for (i, (id, name)) in accounts.into_iter().enumerate() {
                 let own: Vec<&Sample> = self.samples.iter().filter(|s| s.vendor == vendor && s.account == id).collect();
                 let title = match (many, name.trim()) {
@@ -127,7 +128,8 @@ impl Limits {
                     (true, n) if n.is_empty() || n.contains('@') => format!("{title} {}", i + 1),
                     (true, n) => format!("{title} {n}"),
                 };
-                all.extend(if own.is_empty() && known { Some(waits(title)) } else { limit(title, &own, now) });
+                let active = self.logins.values().any(|l| *l == id);
+                all.extend(limit(title.clone(), &own, now).or_else(|| active.then(|| waits(title))));
             }
         }
         all
@@ -150,11 +152,11 @@ fn limit(name: String, own: &[&Sample], now: u64) -> Option<Limit> {
     let long_ago = |s: &Sample| now.saturating_sub(s.t) > OLD;
     let old = now.saturating_sub(last) > OLD;
     let mut tip = vec![format!("{name} 사용 한도 (쓴 만큼)")];
-    let mut spans = Vec::new();
+    let (mut spans, mut oldest) = (Vec::new(), last);
     for (key, label) in SPANS {
         // Of several kinds of models the one that is used most, of those measured last.
         let newest = own.iter().filter(|s| s.window == key).map(|s| s.t).max().unwrap_or(0);
-        let Some(s) = own.iter().filter(|s| s.window == key && s.t + OLD >= newest).max_by(|a, b| (!over(a), a.used_percent).partial_cmp(&(!over(b), b.used_percent)).unwrap()) else { continue };
+        let Some(s) = own.iter().filter(|s| s.window == key && s.t + AT_ONCE >= newest).max_by(|a, b| (!over(a), a.used_percent).partial_cmp(&(!over(b), b.used_percent)).unwrap()) else { continue };
         if over(s) {
             spans.push(Span { label, percent: None, old: true, left: ["새로 시작".into(), String::new()], ..Default::default() });
             tip.push(format!("{label}: 새로 시작했고 아직 재지 않음"));
@@ -164,7 +166,8 @@ fn limit(name: String, own: &[&Sample], now: u64) -> Option<Limit> {
         let left = s.resets_at.map(|r| until((r * 1000.) as u64, now));
         // 99.8 is not all of it.
         let percent = if used < 100. { (used.round() as u64).min(99) } else { 100 };
-        let when = if long_ago(s) && !old { format!(" ({}에 잼)", ago(s.t, now)) } else { String::new() };
+        oldest = oldest.min(s.t);
+        let when = if long_ago(s) { format!(" ({}에 잼)", ago(s.t, now)) } else { String::new() };
         tip.push(format!("{label}: {percent}%{}{when}", left.as_ref().map_or(String::new(), |l| format!(", {} 뒤 새로 시작", l[0]))));
         let tone = if long_ago(s) { Tone::Calm } else if used >= NEAR { Tone::Near } else if used >= HIGH { Tone::High } else { Tone::Calm };
         spans.push(Span { label, percent: Some(percent), tone, old: long_ago(s), left: left.unwrap_or_default() });
@@ -173,7 +176,7 @@ fn limit(name: String, own: &[&Sample], now: u64) -> Option<Limit> {
         return None;
     }
     tip.push(format!("{} 잰 값 (Headroom)", ago(last, now)));
-    Some(Limit { name, spans, old: old.then(|| format!("{} 값", ago(last, now))), tip: tip.join("\r\n") })
+    Some(Limit { name, spans, old: old.then(|| format!("{} 값", ago(oldest, now))), tip: tip.join("\r\n") })
 }
 
 #[cfg(test)]

@@ -191,7 +191,8 @@ impl Pc {
         let full = card.used.filter(|_| own).map_or(0., |u| u as f64 / card.memory as f64);
         Some(Cell {
             name: "GPU".into(),
-            value: self.gpu.0.back().map_or("–".into(), |p| percent(*p)),
+            // Asked without an answer: what it was before is not what it is.
+            value: self.gpu.0.back().filter(|_| self.lost == 0).map_or("–".into(), |p| percent(*p)),
             sub: if own { format!("{}/{}G", card.used.map_or("–".into(), |u| format!("{:.1}", u as f64 / G)), size(card.memory as f64 / G)) } else { "내장 그래픽".into() },
             tone: if full >= 0.95 { Tone::High } else { Tone::Calm },
             graph: self.gpu.graph(),
@@ -250,7 +251,7 @@ fn disk() -> Option<Cell> {
         let (mut free, mut size) = (0u64, 0u64);
         const FIXED: u32 = 3;
         unsafe {
-            if GetDriveTypeW(PCWSTR(root.as_ptr())) == FIXED && GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut size), Some(&mut free)).is_ok() && size > 0 {
+            if GetDriveTypeW(PCWSTR(root.as_ptr())) == FIXED && GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), Some(&mut free), Some(&mut size), None).is_ok() && size > 0 {
                 all.push((letter, free as f64, size as f64));
             }
         }

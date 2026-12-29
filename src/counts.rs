@@ -218,7 +218,11 @@ impl Counts {
         if midnight != self.midnight {
             // Another day: begun anew, with the logs that are written to in it. (What was read may be past its beginning.)
             self.midnight = midnight;
-            self.files.clear();
+            // Codex may still hold on to those of the last day, and then they do not tell that they are written to.
+            self.files.retain(|_, f| matches!(f.kind, Kind::Codex { today, .. } if today.all > 0));
+            for (path, f) in &mut self.files {
+                *f = One::open(path, true);
+            }
             self.answers.clear();
             (self.walk, self.all_days) = (None, None);
         }
