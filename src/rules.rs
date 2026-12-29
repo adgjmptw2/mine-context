@@ -68,9 +68,14 @@ pub fn folder(cwd: &str) -> String {
 /// The folder a repository's own `.git` is in, if `root` is only a second place to work in it (`git worktree`).
 fn first(root: &Path) -> Option<PathBuf> {
     let to = std::fs::read_to_string(root.join(".git")).ok()?;
-    let to = root.join(to.trim().strip_prefix("gitdir:")?.trim());
+    // It may be written from there on, with `..`.
+    let to = std::path::absolute(root.join(to.trim().strip_prefix("gitdir:")?.trim())).ok()?;
     // <first>\.git\worktrees\<name>
     let git = to.parent().filter(|w| w.file_name().is_some_and(|n| n == "worktrees"))?.parent()?;
+    // One without a place to work in has no folder of its own.
+    if git.file_name()? != ".git" {
+        return None;
+    }
     Some(git.parent()?.to_owned())
 }
 
@@ -153,7 +158,8 @@ impl Reader {
             }
             for d in down.into_iter().filter(|_| agy) {
                 add(Kind::Agy, vec![d.join("GEMINI.md")], &name(d));
-                if !codex {
+                // Codex reads another one there, or is not here.
+                if !codex || d.join("AGENTS.override.md").is_file() {
                     add(Kind::Agy, vec![d.join("AGENTS.md")], &name(d));
                 }
             }
@@ -208,11 +214,12 @@ fn rule(kind: Kind, name: String, files: &[(&Path, u64, u64)], codex: &[PathBuf]
         }
         Kind::Claude => ((lines, ADVISED), [format!("{lines} / 권장 {ADVISED}줄"), format!("{lines}줄")], format!("Claude가 대화를 열 때마다 읽는 규칙\r\n{lines}줄, {}바이트\r\n{ADVISED}줄 아래를 권해요. 넘어도 잘리지는 않아요", commas(size))),
         Kind::Codex(most, agy) => {
-            // AGY goes by each file, and does not read Codex's own.
-            let largest = files.iter().filter(|f| agy && !codex.iter().any(|c| f.0.starts_with(c))).map(|f| f.1).max().unwrap_or(0);
-            let (all, each) = ((size, most), (largest, AGY));
+            // AGY goes by each file, and does not read those only Codex knows.
+            let its = files.iter().filter(|f| agy && !codex.iter().any(|c| f.0.starts_with(c)) && f.0.file_name().is_some_and(|n| n.eq_ignore_ascii_case("AGENTS.md")));
+            let largest = its.map(|f| f.1).max();
+            let (all, each) = ((size, most), (largest.unwrap_or(0), AGY));
             let (full, whose) = if of(each) > of(all) { (each, "AGY") } else { (all, "Codex") };
-            let mut tip = format!("{}\r\n{} / {}바이트 ({whose} 기준)\r\n{cut}", if agy { "Codex와 AGY가 읽는 규칙" } else { "Codex가 읽는 규칙" }, commas(full.0), commas(full.1));
+            let mut tip = format!("{}\r\n{} / {}바이트 ({whose} 기준)\r\n{cut}", if largest.is_some() { "Codex와 AGY가 읽는 규칙" } else { "Codex가 읽는 규칙" }, commas(full.0), commas(full.1));
             if files.len() > 1 {
                 files.iter().for_each(|f| tip.push_str(&format!("\r\n{}  {} B", f.0.display(), commas(f.1))));
             }
@@ -285,7 +292,11 @@ mod tests {
         put(u.join(".codex\\config.toml"), "model = 'x'\nproject_doc_max_bytes = 65_536 # more\n[a]\nproject_doc_max_bytes = 1\n");
         assert_eq!(read(&mut r).0[0].0, "MEMORY.md");
         std::fs::create_dir_all(u.join(".gemini")).unwrap();
-        let first = r.read(&open).files[0].clone();
+        // That one is not read by Codex, but by AGY.
+        let both = r.read(&open).files;
+        assert_eq!((both[0].name.as_str(), both[0].value[0].as_str(), both[0].percent), ("AGENTS.md", "30,000 / 24,000 B", 125));
+        assert!(both[0].tip.starts_with("AGY가 읽는 규칙"));
+        let first = both[1].clone();
         assert_eq!((first.value[0].as_str(), first.percent), ("26,214 / 24,000 B", 109));
         assert!(first.tip.starts_with("Codex와 AGY가 읽는 규칙") && first.tip.contains("(AGY 기준)") && first.tip.contains("sub\\AGENTS.override.md  7,000 B"));
         // One for all conversations goes by that, though it is over the folder as well.
@@ -300,6 +311,10 @@ mod tests {
         put(tree.join(".git"), &format!("gitdir: {}\n", work.join(".git\\worktrees\\tree").display().to_string().replace('\\', "/")));
         let there = [(claude.clone(), tree.to_string_lossy().into_owned())];
         assert_eq!(r.read(&there).notes.unwrap().each.len(), 2);
+        put(tree.join(".git"), "gitdir: ../dev/app/.git/worktrees/tree\n");
+        assert_eq!(r.read(&there).notes.unwrap().each.len(), 2);
+        put(tree.join(".git"), "gitdir: ../dev/app/x.git/worktrees/tree\n");
+        assert!(super::first(&tree).is_none() && r.read(&there).notes.is_none());
         std::fs::remove_dir_all(&u).unwrap();
         assert!(read(&mut r).0.is_empty() && r.lines.is_empty());
     }
