@@ -25,7 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TM
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, Result, w};
 
-use crate::dock::{self, Rect};
+use crate::dock::{self, Rect, Screen};
 use crate::keep::{Keep, LEAST, WIDTH};
 use crate::look::Tone;
 use crate::watch::{Home, Shown, Watch};
@@ -86,6 +86,18 @@ struct Paint {
     brush: ID2D1SolidColorBrush,
 }
 
+#[derive(Clone, Copy)]
+struct Held {
+    from: Rect,
+    /// As on an unscaled screen: it may be let go on one with another scale.
+    size: (f32, f32),
+    /// Where the mouse took hold.
+    by: (i32, i32),
+}
+
+/// One conversation: a program, its start and what is talked about in it.
+type Who = (u32, u64, String);
+
 struct Ui {
     hwnd: HWND,
     tip: Cell<HWND>,
@@ -98,7 +110,7 @@ struct Ui {
     scroll: Cell<f32>,
     hot: Cell<Hit>,
     /// With whose row it is: another may have come in its place before the button is let go.
-    pressed: Cell<(Hit, u64)>,
+    pressed: RefCell<(Hit, Option<Who>)>,
     inside: Cell<bool>,
     keep: RefCell<Keep>,
     data: PathBuf,
@@ -111,8 +123,11 @@ struct Ui {
     at_side: Cell<bool>,
     /// It is being put somewhere: a screen's other scale is already reckoned with.
     placing: Cell<bool>,
-    /// Being moved or resized by the user: from where, and where the mouse took hold.
-    held: Cell<Option<(Rect, (i32, i32))>>,
+    /// Where it was put last, and the screens there were.
+    placed: Cell<Option<Rect>>,
+    screens: RefCell<Vec<Screen>>,
+    /// Being moved or resized by the user.
+    held: Cell<Option<Held>>,
     watch: RefCell<Option<Arc<Watch>>>,
 }
 
@@ -137,7 +152,7 @@ fn area(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
 }
 
-pub fn run(class: &str, data: PathBuf, homes: Vec<Home>) -> Result<()> {
+pub fn run(class: &str, data: PathBuf, homes: impl FnOnce() -> Vec<Home> + Send + 'static) -> Result<()> {
     unsafe {
         dark_menus();
         let me: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -215,7 +230,7 @@ impl Ui {
                 shown: RefCell::new(None),
                 scroll: Cell::new(0.),
                 hot: Cell::default(),
-                pressed: Cell::default(),
+                pressed: RefCell::default(),
                 inside: Cell::new(false),
                 keep: RefCell::new(keep),
                 data,
@@ -224,13 +239,15 @@ impl Ui {
                 down: Cell::new(false),
                 at_side: Cell::new(false),
                 placing: Cell::new(false),
+                placed: Cell::new(None),
+                screens: RefCell::default(),
                 held: Cell::new(None),
                 watch: RefCell::new(None),
             })
         }
     }
 
-    fn begin(&self, me: HINSTANCE, homes: Vec<Home>) {
+    fn begin(&self, me: HINSTANCE, homes: impl FnOnce() -> Vec<Home> + Send + 'static) {
         unsafe {
             let on = 1i32;
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const on).cast(), 4);
@@ -279,8 +296,9 @@ impl Ui {
         self.keep.borrow().save(&self.data);
     }
 
+    /// On another virtual desktop nobody sees it.
     fn visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+        unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() && !sys::cloaked(self.hwnd) }
     }
 
     // ---- where it is ----
@@ -304,7 +322,8 @@ impl Ui {
         let screens = sys::screens();
         let size = (k.width.max(LEAST.0), k.height.unwrap_or(self.content().min(MOST)).max(LEAST.1));
         let mut gone = false;
-        let side = self.term.get().filter(|_| k.beside).and_then(|(t, _)| {
+        *self.screens.borrow_mut() = screens.clone();
+        let side = self.term.get().filter(|(t, pid)| k.beside && sys::pid_of(*t) == *pid).and_then(|(t, _)| {
             if unsafe { IsIconic(t).as_bool() || !IsWindowVisible(t).as_bool() } || sys::cloaked(t) {
                 gone = true;
                 return None;
@@ -343,8 +362,31 @@ impl Ui {
             self.placing.set(true);
             let _ = SetWindowPos(self.hwnd, Some(after), r.l, r.t, r.w(), r.h(), flags | SWP_SHOWWINDOW);
             self.placing.set(false);
+            self.placed.set(self.rect());
         }
         self.scroll_to(self.scroll.get());
+    }
+
+    fn rect(&self) -> Option<Rect> {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut r) }.ok()?;
+        Some(Rect::new(r.left, r.top, r.right, r.bottom))
+    }
+
+    /// Moved with the keys (Win+Shift+arrow) or by another program: that is where the user put it, too.
+    fn moved(&self) {
+        let own = self.placing.get() || self.held.get().is_some() || self.at_side.get();
+        let Some(last) = self.placed.get().filter(|_| !own && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }) else { return };
+        let Some(r) = self.rect().filter(|r| (r.l, r.t) != (last.l, last.t)) else { return };
+        let screens = sys::screens();
+        // A screen was unplugged and Windows took it to another: it goes back when that one is there again.
+        if screens != *self.screens.borrow() {
+            return;
+        }
+        self.placed.set(Some(r));
+        let r = dock::whole(r, &screens);
+        self.keep.borrow_mut().at = Some((r.l, r.t));
+        self.save();
     }
 
     /// Finds the terminal, and asks to be told of its moves.
@@ -394,27 +436,27 @@ impl Ui {
 
     /// The user let go of it.
     fn put(&self) {
-        let Some((from, _)) = self.held.take() else { return };
-        let mut r = RECT::default();
-        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
-            return;
-        }
+        let Some(Held { from, size, .. }) = self.held.take() else { return };
+        let Some(r) = self.rect() else { return };
         {
             let mut k = self.keep.borrow_mut();
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            if w != from.w() {
-                k.width = w as f32 / self.dpi.get();
+            let (w, h) = (r.w() as f32 / self.dpi.get(), r.h() as f32 / self.dpi.get());
+            // Rounded to whole pixels on the way from one scale to another.
+            let (wider, higher) = ((w - size.0).abs() >= 1., (h - size.1).abs() >= 1.);
+            if wider {
+                k.width = w;
             }
-            if h != from.h() {
-                k.height = Some(h as f32 / self.dpi.get());
+            if higher {
+                k.height = Some(h);
             }
-            let moved = (r.left - from.l).abs().max((r.top - from.t).abs());
+            let moved = (r.l - from.l).abs().max((r.t - from.t).abs());
             // Taken away from the terminal's side; a little is a slip of the hand.
-            if self.at_side.get() && (w, h) == (from.w(), from.h()) && moved > self.px(24.) {
+            if self.at_side.get() && !wider && !higher && moved > self.px(24.) {
                 k.beside = false;
             }
             if !(k.beside && self.at_side.get()) && moved > 0 {
-                k.at = Some((r.left, r.top));
+                let r = dock::whole(r, &sys::screens());
+                k.at = Some((r.l, r.t));
             }
         }
         self.save();
@@ -482,12 +524,10 @@ impl Ui {
         }).unwrap_or_default()
     }
 
-    /// The start of the program a row is of.
-    fn whose(&self, h: Hit) -> u64 {
-        match h {
-            Hit::Row(i) => self.shown.borrow().as_ref().and_then(|s| Some(s.rows.get(i)?.started)).unwrap_or(0),
-            _ => 0,
-        }
+    /// The conversation a row is of.
+    fn whose(&self, h: Hit) -> Option<Who> {
+        let Hit::Row(i) = h else { return None };
+        self.shown.borrow().as_ref()?.rows.get(i).map(|r| (r.pid, r.started, r.session.clone()))
     }
 
     /// The mouse is at `at` (or where it was): what is under it, and its hint.
@@ -563,8 +603,7 @@ impl Ui {
                 let _ = DestroyWindow(self.hwnd);
             },
             Hit::Row(i) => {
-                let who = self.shown.borrow().as_ref().and_then(|s| s.rows.get(i).map(|r| (r.pid, r.started)));
-                if let Some(w) = who.and_then(|(pid, since)| sys::window_above(pid, since)) {
+                if let Some(w) = self.whose(Hit::Row(i)).and_then(|(pid, since, _)| sys::window_above(pid, since)) {
                     unsafe {
                         if IsIconic(w).as_bool() {
                             let _ = ShowWindowAsync(w, SW_RESTORE);
@@ -853,7 +892,8 @@ impl Ui {
                 return None;
             }
             WM_WINDOWPOSCHANGED => {
-                // Shown or hidden; WM_SIZE and WM_MOVE come from what Windows does with it.
+                // Moved, shown or hidden; WM_SIZE and WM_MOVE come from what Windows does with it.
+                self.moved();
                 self.watching(self.visible());
                 return None;
             }
@@ -862,16 +902,16 @@ impl Ui {
                 i.ptMinTrackSize = POINT { x: self.px(LEAST.0), y: self.px(LEAST.1) };
             }
             WM_ENTERSIZEMOVE => {
-                let (mut r, mut p) = (RECT::default(), POINT::default());
+                let mut p = POINT::default();
                 unsafe {
-                    let _ = GetWindowRect(self.hwnd, &mut r);
                     let _ = GetCursorPos(&mut p);
                 }
-                self.held.set(Some((Rect::new(r.left, r.top, r.right, r.bottom), (p.x - r.left, p.y - r.top))));
+                let dpi = self.dpi.get();
+                self.held.set(self.rect().map(|r| Held { from: r, size: (r.w() as f32 / dpi, r.h() as f32 / dpi), by: (p.x - r.l, p.y - r.t) }));
             }
             WM_MOVING => {
                 // Reckoned from the mouse, not from where it was last: else it could not be pulled off an edge.
-                if let Some((_, by)) = self.held.get() {
+                if let Some(Held { by, .. }) = self.held.get() {
                     let r = unsafe { &mut *(lp.0 as *mut RECT) };
                     let mut p = POINT::default();
                     if unsafe { GetCursorPos(&mut p) }.is_ok() {
@@ -892,10 +932,9 @@ impl Ui {
                         let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                 }
-                // The same size on this screen is not a size the user gave it; it was moved all the same.
-                if let Some((from, (x, y))) = self.held.get() {
+                if let Some(h) = self.held.get() {
                     let by = |v: i32| (v as f32 * by_how_much).round() as i32;
-                    self.held.set(Some((Rect::new(from.l, from.t, from.l + r.right - r.left, from.t + r.bottom - r.top), (by(x), by(y)))));
+                    self.held.set(Some(Held { by: (by(h.by.0), by(h.by.1)), ..h }));
                 }
                 self.redraw();
             }
@@ -921,7 +960,7 @@ impl Ui {
             WM_LBUTTONDOWN => {
                 let (x, y) = inside();
                 let h = self.hit(x, y);
-                self.pressed.set((h, self.whose(h)));
+                *self.pressed.borrow_mut() = (h, self.whose(h));
                 unsafe { SetCapture(self.hwnd) };
             }
             WM_LBUTTONUP => {
@@ -930,7 +969,8 @@ impl Ui {
                 }
                 let (x, y) = inside();
                 let h = self.hit(x, y);
-                if (h, self.whose(h)) == self.pressed.take() {
+                let pressed = self.pressed.take();
+                if (h, self.whose(h)) == pressed {
                     self.click(h);
                 }
             }
@@ -952,8 +992,7 @@ impl Ui {
                     self.follow();
                     self.settle();
                 }
-                // On another virtual desktop nobody sees it.
-                self.watching(self.visible() && !sys::cloaked(self.hwnd));
+                self.watching(self.visible());
             }
             WM_TIMER if wp.0 == STILL_READS => {
                 unsafe {

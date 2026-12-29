@@ -84,6 +84,11 @@ pub fn terminal() -> Option<HWND> {
     })
 }
 
+/// Whether it may be a Claude Code, where its note does not say when it was started.
+pub fn like_claude(pid: u32) -> bool {
+    exe(pid).is_some_and(|n| ["claude", "node", "bun"].iter().any(|k| n.starts_with(k)))
+}
+
 /// The window a program (started then) runs in: that of the nearest one above it that has any. Explorer is above all
 /// that was started from the desktop, and its windows are folders.
 pub fn window_above(pid: u32, since: u64) -> Option<HWND> {

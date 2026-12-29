@@ -32,7 +32,7 @@ pub fn homes(user: &Path, named: Option<PathBuf>, accounts: &str) -> Vec<Home> {
     let mut all = vec![Home { dir: user.join(".claude"), own: user.join(".claude.json") }];
     for d in named.into_iter().chain(account_dirs(accounts, user)) {
         // The same folder may be written in more than one way.
-        let one = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let one = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned()).to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
         if d.is_absolute() && all.iter().all(|h| one(&h.dir) != one(&d)) {
             all.push(Home::at(d));
         }
@@ -71,8 +71,8 @@ enum Kept {
 struct Place {
     home: Home,
     settings: Settings,
-    /// The two files' times when they were read, and when they are looked at again.
-    stamp: [Option<SystemTime>; 2],
+    /// The two files' times and lengths when they were read, and when they are looked at again.
+    stamp: [Option<(SystemTime, u64)>; 2],
     next: Option<Instant>,
 }
 
@@ -128,10 +128,12 @@ impl Place {
     fn refresh(&mut self, now: Instant) {
         self.next = Some(now + SELDOM);
         let files = [self.home.dir.join("settings.json"), self.home.own.clone()];
-        let stamp = files.each_ref().map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
+        let stamp = files.each_ref().map(|f| std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok());
         if stamp != self.stamp {
             // One that is there but cannot be read, or not whole: what was read before holds until the next look.
+            let first = self.stamp == [None; 2];
             let read = |f: &PathBuf| match std::fs::read_to_string(f) {
+                Ok(t) if t.trim().is_empty() && !first => None,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
                 r => r.ok(),
             };
@@ -182,11 +184,12 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// `tell`: called when there is something else to show.
-    pub fn start(homes: Vec<Home>, tell: impl Fn() + Send + 'static) -> Arc<Watch> {
+    /// `homes`: asked for in the reading thread, as a folder may be slow to answer. `tell`: called when there is
+    /// something else to show.
+    pub fn start(homes: impl FnOnce() -> Vec<Home> + Send + 'static, tell: impl Fn() + Send + 'static) -> Arc<Watch> {
         let w = Arc::new(Watch::default());
         let own = w.clone();
-        std::thread::spawn(move || own.run(Reader::new(homes), tell));
+        std::thread::spawn(move || own.run(Reader::new(homes()), tell));
         w
     }
 
@@ -199,7 +202,7 @@ impl Watch {
             }
             drop(seen);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-            let talks = reader.talks(|pid, from| sys::started(pid).is_some_and(|t| from == 0 || t == from));
+            let talks = reader.talks(|pid, from| sys::started(pid).is_some_and(|t| if from == 0 { sys::like_claude(pid) } else { t == from }));
             let shown = Shown { waits: false, heading: heading(&talks), rows: talks.iter().map(|t| row(t, now)).collect() };
             if last.as_ref() != Some(&shown) {
                 *self.news.lock().unwrap() = Some(shown.clone());
@@ -270,6 +273,9 @@ mod tests {
         r.places[0].next = None;
         let t = r.talks(alive);
         assert_eq!((t.len(), used(&t)[0].1, t[0].full), (2, Some(120_000), Some(167_000)));
+        write(c.join("settings.json"), "");
+        r.places[0].next = None;
+        assert_eq!(r.talks(alive)[1].full, Some(167_000));
         write(c.join("settings.json"), "{}");
         r.places[0].next = None;
         assert_eq!(r.talks(alive)[1].full, Some(367_000));

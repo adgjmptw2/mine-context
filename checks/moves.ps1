@@ -37,6 +37,13 @@ try {
     Check 'its width is kept, its height still goes by its rows' ($s.width -eq 420 -and $null -eq $s.height) $s
     Drag $w 60 70 420 300
     Check 'then its height too' ((Settings $a).height -eq 300) (Settings $a)
+    $d.Move($w, 100, 90, 420, 300)
+    Check 'moved with the keys or by another program: that is kept too' (Wait-For { & $same (Settings $a).at (100, 90) }) (Settings $a)
+    $d.Show($w, 6); $d.Show($w, 9)
+    Check 'taken down and up again it did not move' ((& $same (Settings $a).at (100, 90)) -and (& $same $d.Rect($w) (100, 90, 520, 390))) "$(Settings $a) $($d.Rect($w))"
+    Drag $w 1700 70 420 300
+    Check 'let go half off the screen it comes back onto it' (Wait-For { $r = $d.Rect($w); ($r[0] % 1920) + 420 -le 1920 }) "$($d.Rect($w))"
+    Drag $w 60 70 420 300
     $d.Click($w, 420 - 8 - 80, 18)
     Check 'the pin lets it go under others' (!$d.OnTop($w) -and !(Settings $a).on_top) (Settings $a)
     $q = $d.Start($Exe, "`"--data=$a`" `"--user=$h`"")
@@ -102,8 +109,10 @@ try {
     $high = { $r = $d.Rect($w); $r[3] - $r[1] }
     New-Home $h ($two + , @('셋', 'idle', -3, 0, $o)) @($x, $y, $z)
     Check 'another conversation: one row more' (Wait-For { (& $high) -eq 282 }) (& $high)
+    $d.Move($w, 700, 300, 340, 282)
     $d.Kill($x)
     Check 'one that ended is gone though its note is still there' (Wait-For { (& $high) -eq 212 }) (& $high)
+    Check 'and it is still where it was moved to' (& $same $d.Rect($w) (700, 300, 1040, 512)) "$($d.Rect($w))"
     $n = $q.HandleCount
     $before = $d.Shot($w, "$tmp\a.png"); $f = [IO.File]::ReadAllBytes("$tmp\a.png")
     [IO.File]::AppendAllText("$h\.claude\projects\C--work\talk-1.jsonl", '{"type":"assistant","isSidechain":false,"message":{"model":"claude-opus-5-6","usage":{"input_tokens":350000}}}' + "`n")
@@ -111,7 +120,8 @@ try {
     $d.Kill($y); $d.Kill($z)
     Check 'none left: it says so' (Wait-For { (& $high) -eq 140 }) (& $high)
     Start-Sleep 3; $q.Refresh()
-    Check 'it holds on to nothing' ($q.HandleCount -le $n + 3) "$n -> $($q.HandleCount)"
+    # Some things are loaded once; checks\leaks.ps1 looks longer.
+    Check 'it holds on to nothing' ($q.HandleCount -le $n + 15) "$n -> $($q.HandleCount)"
     $d.Kill($p)
   }
 } finally { $d.Dispose(); Start-Sleep -Milliseconds 200; [IO.Directory]::Delete($tmp, $true) }

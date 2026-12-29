@@ -35,7 +35,7 @@ impl Keep {
     pub fn load(dir: &Path) -> Keep {
         let mut k: Keep = std::fs::read(file(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         // Nothing it wrote itself is out of these.
-        k.at = k.at.filter(|(x, y)| x.abs() < 100_000 && y.abs() < 100_000);
+        k.at = k.at.filter(|(x, y)| x.unsigned_abs() < 100_000 && y.unsigned_abs() < 100_000);
         k.width = if k.width.is_finite() { k.width.clamp(LEAST.0, 4000.) } else { WIDTH };
         k.height = k.height.filter(|h| h.is_finite()).map(|h| h.clamp(LEAST.1, 4000.));
         k
@@ -64,7 +64,7 @@ mod tests {
         assert_eq!(Keep::load(&dir), k);
         std::fs::write(file(&dir), "{\"beside\":true}").unwrap();
         assert_eq!(Keep::load(&dir), Keep { beside: true, ..Keep::default() });
-        std::fs::write(file(&dir), r#"{"at":[2147483647,0],"width":1e30,"height":-5}"#).unwrap();
+        std::fs::write(file(&dir), r#"{"at":[-2147483648,0],"width":1e30,"height":-5}"#).unwrap();
         assert_eq!(Keep::load(&dir), Keep { width: 4000., height: Some(140.), ..Keep::default() });
         std::fs::write(file(&dir), "{\"besi").unwrap();
         assert_eq!(Keep::load(&dir), Keep::default());

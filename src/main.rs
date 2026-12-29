@@ -42,8 +42,8 @@ fn main() {
             return;
         }
     }
-    let homes = match (&whose, env("USERPROFILE")) {
-        (Some(u), _) => watch::homes(u, None, ""),
+    let homes = move || match (whose, env("USERPROFILE")) {
+        (Some(u), _) => watch::homes(&u, None, ""),
         (None, Some(u)) => {
             let accounts = std::fs::read_to_string(u.join(".headroom\\accounts.toml")).unwrap_or_default();
             watch::homes(&u, env("CLAUDE_CONFIG_DIR"), &accounts)

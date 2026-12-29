@@ -57,10 +57,21 @@ pub fn beside(term: Rect, screens: &[Screen], size: (f32, f32), gap: f32) -> Opt
     [term.r + gap, term.l - gap - w].into_iter().map(|l| Rect::new(l, t, l + w, b)).find(|r| r.l >= k.l && r.r <= k.r && r.h() >= s.px(LOW))
 }
 
+/// All of it on the screen it is mostly on: where it is from now on.
+pub fn whole(r: Rect, screens: &[Screen]) -> Rect {
+    let Some(k) = screen_of(&r, screens).map(|s| s.work) else { return r };
+    let (w, h) = (r.w().min(k.w()), r.h().min(k.h()));
+    let (x, y) = (r.l.min(k.r - w).max(k.l), r.t.min(k.b - h).max(k.t));
+    Rect::new(x, y, x + w, y + h)
+}
+
 /// Where it was put, all of it on that screen; if that screen is gone, at the top right of the first one.
 pub fn alone(at: Option<(i32, i32)>, size: (f32, f32), screens: &[Screen], margin: f32) -> Option<Rect> {
     let put = at.and_then(|(x, y)| {
-        // The screen most of its top is on: the size there is not known before.
+        // The screen its corner is on (see `whole`); else the one most of its top is on.
+        if let Some(s) = screens.iter().find(|s| s.all.shared(&Rect::new(x, y, x + 1, y + 1)) > 0) {
+            return Some((x, y, s));
+        }
         let s = screens.iter().max_by_key(|s| s.all.shared(&Rect::new(x, y, x + s.px(size.0), y + s.px(LOW))))?;
         (s.all.shared(&Rect::new(x, y, x + s.px(size.0), y + s.px(LOW))) > 0).then_some((x, y, s))
     });
@@ -123,6 +134,19 @@ mod tests {
         assert_eq!(beside(Rect::new(500, 100, 1560, 900), &[ONE, large], S, 4.), Some(Rect::new(1564, 100, 1904, 400)));
         assert_eq!(beside(Rect::new(2500, 100, 3440, 900), &[ONE, large], S, 4.), Some(Rect::new(1984, 100, 2494, 550)));
         assert_eq!(alone(Some((2000, 40)), S, &[ONE, large], 24.), Some(Rect::new(2000, 40, 2510, 490)));
+    }
+
+    #[test]
+    fn it_stays_on_the_screen_it_was_let_go_on() {
+        let large = Screen { scale: 2., ..TWO };
+        // Close to the other screen, where it would be twice as wide.
+        assert_eq!(alone(Some((1580, 40)), S, &[ONE, large], 24.), Some(Rect::new(1580, 40, 1920, 340)));
+        // Let go on the edge between them: it goes to the one it is mostly on.
+        let r = whole(Rect::new(1890, 40, 2570, 640), &[ONE, large]);
+        assert_eq!(r, Rect::new(1920, 40, 2600, 640));
+        assert_eq!(alone(Some((r.l, r.t)), S, &[ONE, large], 24.), Some(r));
+        assert_eq!(whole(Rect::new(1500, 900, 1900, 1200), &[ONE, large]), Rect::new(1500, 732, 1900, 1032));
+        assert_eq!(whole(Rect::new(-900, -900, -500, -600), &[ONE]), Rect::new(-900, -900, -500, -600));
     }
 
     #[test]
