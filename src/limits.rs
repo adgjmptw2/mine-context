@@ -1,0 +1,241 @@
+//! How much of each AI's limits is used, from what Headroom writes down (`latest.json`; `state.json`: which login is
+//! used now). It measures; here it is only read. No name of an account is taken out of these files.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::homes::{Homes, one};
+use crate::look::{Tone, ago, until};
+use crate::top::{Limit, Span};
+
+/// How often the file is looked at.
+const EVERY: Duration = Duration::from_secs(10);
+const MINUTE: u64 = 60_000;
+const DAY: u64 = 24 * 60 * MINUTE;
+/// Measured longer ago than this it is said so. (Headroom asks for some only while they are used.)
+const OLD: u64 = 30 * MINUTE;
+const HIGH: f64 = 75.;
+const NEAR: f64 = 90.;
+
+const VENDORS: [(&str, &str); 4] = [("claude", "Claude"), ("codex", "Codex"), ("agy", "AGY"), ("opencode", "OpenCode")];
+const SPANS: [(&str, &str); 3] = [("five_hour", "5시간"), ("weekly", "주"), ("monthly", "월")];
+
+#[derive(Clone, Debug, Deserialize)]
+struct Sample {
+    /// When it was measured (ms).
+    #[serde(default)]
+    t: u64,
+    vendor: String,
+    #[serde(default)]
+    account: String,
+    window: String,
+    used_percent: f64,
+    /// Seconds.
+    resets_at: Option<f64>,
+}
+
+#[derive(Default)]
+pub struct Limits {
+    /// Codex's folders and Claude's, in Headroom's way of writing them, with the name the user gave the account.
+    codex: Vec<(String, String)>,
+    claude: Vec<(String, String)>,
+    dirs: Vec<PathBuf>,
+    samples: Vec<Sample>,
+    /// "claude|<folder>" or "agy": the login it has now.
+    logins: BTreeMap<String, String>,
+    stamp: Option<(PathBuf, [Option<(SystemTime, u64)>; 2])>,
+    next: Option<Instant>,
+}
+
+impl Limits {
+    pub fn new(h: &Homes) -> Limits {
+        let named = |dirs: Vec<PathBuf>, vendor: &str| {
+            dirs.iter().map(|d| {
+                let id = one(d);
+                let name = h.accounts.iter().find(|a| a.vendor == vendor && one(&a.dir) == id).map(|a| a.name.clone()).unwrap_or_default();
+                (id, name)
+            }).collect()
+        };
+        Limits { codex: named(h.codex.clone(), "codex"), claude: named(h.claude.iter().map(|c| c.dir.clone()).collect(), "claude"), dirs: h.headroom.clone(), ..Default::default() }
+    }
+
+    /// `now`: ms since 1970.
+    pub fn read(&mut self, now: u64) -> Vec<Limit> {
+        let at = Instant::now();
+        if self.next.is_none_or(|n| at >= n) {
+            self.next = Some(at + EVERY);
+            self.look();
+        }
+        self.shown(now)
+    }
+
+    fn look(&mut self) {
+        let Some(dir) = self.dirs.iter().find(|d| d.join("latest.json").is_file()) else {
+            (self.samples, self.stamp) = (Vec::new(), None);
+            return;
+        };
+        let files = [dir.join("latest.json"), dir.join("state.json")];
+        let stamp = Some((dir.clone(), files.each_ref().map(|f| std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok())));
+        if stamp == self.stamp {
+            return;
+        }
+        // Caught while it was written: as it was, until the next look.
+        let read = |f: &PathBuf| std::fs::read(f).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let Some(latest) = read(&files[0]) else { return };
+        let state = read(&files[1]);
+        if state.is_none() && files[1].exists() {
+            return;
+        }
+        self.samples = latest["samples"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| Sample::deserialize(v).ok()).filter(|s| s.used_percent.is_finite()).collect();
+        self.logins = state.and_then(|s| Some(s["active_login"].as_object()?.iter().filter_map(|(k, v)| Some((k.to_lowercase(), v.as_str()?.to_owned()))).collect())).unwrap_or_default();
+        self.stamp = stamp;
+    }
+
+    /// The accounts of `vendor` that are used now, each with its name if there may be more than one.
+    fn accounts(&self, vendor: &str) -> Vec<(String, String)> {
+        let of = |id: &str| self.samples.iter().any(|s| s.vendor == vendor && s.account == id);
+        let mut all: Vec<(String, String)> = match vendor {
+            "claude" => self.claude.iter().filter_map(|(dir, name)| Some((self.logins.get(&format!("claude|{dir}"))?.clone(), name.clone()))).collect(),
+            "codex" => self.codex.clone(),
+            _ => self.logins.get(vendor).map(|id| (id.clone(), String::new())).into_iter().collect(),
+        };
+        all.retain(|(id, _)| of(id));
+        // Two folders may have the same login.
+        let mut seen = Vec::new();
+        all.retain(|(id, _)| !seen.contains(id) && { seen.push(id.clone()); true });
+        if all.is_empty() {
+            // Not known which: the one measured last.
+            all.extend(self.samples.iter().filter(|s| s.vendor == vendor).max_by_key(|s| s.t).map(|s| (s.account.clone(), String::new())));
+        }
+        all
+    }
+
+    fn shown(&self, now: u64) -> Vec<Limit> {
+        let mut all = Vec::new();
+        for (vendor, title) in VENDORS {
+            let accounts = self.accounts(vendor);
+            let many = accounts.len() > 1;
+            for (i, (id, name)) in accounts.into_iter().enumerate() {
+                let own: Vec<&Sample> = self.samples.iter().filter(|s| s.vendor == vendor && s.account == id).collect();
+                let title = match (many, name.trim()) {
+                    (false, _) => title.to_owned(),
+                    (true, "") => format!("{title} {}", i + 1),
+                    (true, n) => format!("{title} {n}"),
+                };
+                all.extend(limit(title, &own, now));
+            }
+        }
+        all
+    }
+}
+
+fn limit(name: String, own: &[&Sample], now: u64) -> Option<Limit> {
+    let last = own.iter().map(|s| s.t).max()?;
+    let over = |s: &Sample| s.resets_at.is_some_and(|r| r * 1000. <= now as f64);
+    // An account not used any more.
+    if own.iter().all(|s| over(s)) && now.saturating_sub(last) > DAY {
+        return None;
+    }
+    let old = now.saturating_sub(last) > OLD;
+    let mut tip = vec![format!("{name} 사용 한도 (쓴 만큼)")];
+    let mut spans = Vec::new();
+    for (key, label) in SPANS {
+        // Of several kinds of models the one that is used most.
+        let Some(s) = own.iter().filter(|s| s.window == key).max_by(|a, b| (!over(a), a.used_percent).partial_cmp(&(!over(b), b.used_percent)).unwrap()) else { continue };
+        if over(s) {
+            spans.push(Span { label, percent: None, tone: Tone::Calm, left: ["새로 시작".into(), String::new()] });
+            tip.push(format!("{label}: 새로 시작했고 아직 재지 않음"));
+            continue;
+        }
+        let used = s.used_percent.clamp(0., 100.);
+        let left = s.resets_at.map(|r| until((r * 1000.) as u64, now));
+        // 99.8 is not all of it.
+        let percent = if used < 100. { (used.round() as u64).min(99) } else { 100 };
+        tip.push(format!("{label}: {percent}%{}", left.as_ref().map_or(String::new(), |l| format!(", {} 뒤 새로 시작", l[0]))));
+        spans.push(Span { label, percent: Some(percent), tone: if old { Tone::Calm } else if used >= NEAR { Tone::Near } else if used >= HIGH { Tone::High } else { Tone::Calm }, left: left.unwrap_or_default() });
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    tip.push(format!("{} 잰 값 (Headroom)", ago(last, now)));
+    Some(Limit { name, spans, old: old.then(|| format!("{} 값", ago(last, now))), tip: tip.join("\r\n") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::homes::{Account, Home};
+
+    const NOW: u64 = 1_798_520_700_000;
+
+    fn sample(vendor: &str, account: &str, window: &str, used: f64, minutes_ago: u64, hours_left: f64) -> Value {
+        serde_json::json!({"t": NOW - minutes_ago * MINUTE, "vendor": vendor, "account": account, "window": window, "used_percent": used, "resets_at": NOW as f64 / 1000. + hours_left * 3600., "source": "x"})
+    }
+    fn limits(name: &str, samples: Vec<Value>, state: Value, h: &Homes) -> Limits {
+        let dir = std::env::temp_dir().join(format!("mine-context-limits-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let all: serde_json::Map<String, Value> = samples.into_iter().enumerate().map(|(i, s)| (i.to_string(), s)).collect();
+        std::fs::write(dir.join("latest.json"), serde_json::json!({ "samples": all }).to_string()).unwrap();
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        Limits::new(&Homes { headroom: vec![dir], ..h.clone() })
+    }
+    fn home() -> Homes {
+        Homes { claude: vec![Home { dir: "X:\\me\\.claude".into(), own: "X:\\me\\.claude.json".into() }], codex: vec!["X:\\me\\.codex".into()], ..Default::default() }
+    }
+
+    #[test]
+    fn the_logins_used_now_and_no_other() {
+        let s = vec![
+            sample("claude", "id:a", "five_hour", 7., 1, 2.5),
+            sample("claude", "id:a", "weekly", 22.4, 1, 74.),
+            sample("claude", "id:b", "weekly", 99., 0, 90.),
+            sample("agy", "id:c", "five_hour", 99.79, 2, 0.5),
+            sample("codex", "x:\\me\\.codex", "weekly", 16., 1, 100.),
+            sample("codex", "x:\\test", "weekly", 80., 0, 100.),
+            sample("opencode", "opencode", "monthly", 6., 1, 200.),
+        ];
+        let mut l = limits("now", s, serde_json::json!({"active_login": {"agy": "id:c", "claude|x:\\me\\.claude": "id:a"}}), &home());
+        let all = l.read(NOW);
+        let said: Vec<(&str, String)> = all.iter().map(|l| (l.name.as_str(), l.numbers()[0].clone())).collect();
+        assert_eq!(said, [("Claude", "7% · 주 22%".into()), ("Codex", "주 16%".into()), ("AGY", "99%".into()), ("OpenCode", "월 6%".into())]);
+        assert_eq!(all[0].spans[0].left, ["2시간 30분", "2시간"]);
+        assert_eq!((all[0].tone(), all[2].tone()), (Tone::Calm, Tone::Near));
+        assert!(all[0].tip.contains("주: 22%, 3일 2시간 뒤 새로 시작"), "{}", all[0].tip);
+        assert!(all.iter().all(|l| !l.tip.contains("id:")));
+    }
+
+    #[test]
+    fn what_was_measured_long_ago_is_said_to_be_so() {
+        let s = vec![sample("codex", "x:\\me\\.codex", "five_hour", 95., 200, -1.), sample("codex", "x:\\me\\.codex", "weekly", 95., 200, 20.), sample("agy", "id:gone", "weekly", 40., 3000, -5.)];
+        let all = limits("old", s, serde_json::json!({}), &home()).read(NOW);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].numbers()[0].as_str(), all[0].old.as_deref(), all[0].tone()), ("– · 주 95%", Some("3시간 전 값"), Tone::Calm));
+    }
+
+    #[test]
+    fn two_accounts_of_one_are_told_apart() {
+        let mut h = home();
+        h.codex.push("X:\\work".into());
+        h.accounts = vec![Account { vendor: "codex".into(), name: "work".into(), dir: "X:\\work".into() }];
+        let s = vec![sample("codex", "x:\\me\\.codex", "weekly", 1., 1, 20.), sample("codex", "x:\\work", "weekly", 2., 1, 20.)];
+        let all = limits("two", s, serde_json::json!({}), &h).read(NOW);
+        assert_eq!(all.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Codex 1", "Codex work"]);
+    }
+
+    #[test]
+    fn without_headroom_there_is_nothing_and_half_a_file_changes_nothing() {
+        assert!(Limits::new(&home()).read(NOW).is_empty());
+        let mut l = limits("half", vec![sample("opencode", "o", "weekly", 5., 1, 20.)], serde_json::json!({}), &home());
+        assert_eq!(l.read(NOW).len(), 1);
+        std::fs::write(l.dirs[0].join("latest.json"), "{\"samples\":{").unwrap();
+        l.next = None;
+        assert_eq!(l.read(NOW).len(), 1);
+        std::fs::remove_dir_all(&l.dirs[0]).unwrap();
+        l.next = None;
+        assert!(l.read(NOW).is_empty());
+    }
+}

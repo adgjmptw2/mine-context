@@ -2,13 +2,15 @@
 
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WAIT_TIMEOUT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, SYSTEMTIME, WAIT_TIMEOUT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject};
+use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW};
 use windows::core::{BOOL, PWSTR};
 
 use crate::dock::{Rect, Screen};
@@ -40,10 +42,6 @@ fn exe(pid: u32) -> Option<String> {
     }
 }
 
-fn is_terminal(name: &str) -> bool {
-    name.starts_with("mine-native") || name.starts_with("mine-terminal")
-}
-
 /// Whether a window is a program's own (not a menu, a hint or a box that belongs to another).
 fn is_main(w: HWND) -> bool {
     unsafe {
@@ -73,15 +71,6 @@ fn windows() -> Vec<HWND> {
         let _ = EnumWindows(Some(each), LPARAM(&raw mut all as isize));
     }
     all
-}
-
-/// Mine Terminal's window; of several the front one.
-pub fn terminal() -> Option<HWND> {
-    let mut known: HashMap<u32, bool> = HashMap::new();
-    windows().into_iter().find(|w| {
-        let pid = pid_of(*w);
-        *known.entry(pid).or_insert_with(|| exe(pid).is_some_and(|n| is_terminal(&n)))
-    })
 }
 
 /// Whether it may be a Claude Code, where its note does not say when it was started.
@@ -123,13 +112,18 @@ pub fn window_above(pid: u32, since: u64) -> Option<HWND> {
     None
 }
 
-/// A window's edges as they are seen (Windows counts a few invisible pixels around it too).
-pub fn frame(w: HWND) -> Option<Rect> {
-    let mut r = RECT::default();
+/// When this day began here (ms since 1970).
+pub fn midnight() -> u64 {
+    let (mut utc, mut at) = (SYSTEMTIME::default(), FILETIME::default());
     unsafe {
-        DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut r).cast(), size_of::<RECT>() as u32).or_else(|_| GetWindowRect(w, &mut r)).ok()?;
+        let now = GetLocalTime();
+        let day = SYSTEMTIME { wYear: now.wYear, wMonth: now.wMonth, wDay: now.wDay, ..Default::default() };
+        if TzSpecificLocalTimeToSystemTime(None, &day, &mut utc).is_err() || SystemTimeToFileTime(&utc, &mut at).is_err() {
+            return 0;
+        }
     }
-    Some(Rect::new(r.left, r.top, r.right, r.bottom))
+    // Counted from 1601, in tenths of a microsecond.
+    (((at.dwHighDateTime as u64) << 32 | at.dwLowDateTime as u64) / 10_000).saturating_sub(11_644_473_600_000)
 }
 
 /// On another virtual desktop.
@@ -173,8 +167,9 @@ mod tests {
     }
 
     #[test]
-    fn the_terminal_is_known_by_its_file_whatever_was_put_in_its_place() {
-        assert!(is_terminal("mine-native.exe") && is_terminal("mine-native.prev8.exe") && is_terminal("mine-terminal.exe"));
-        assert!(!is_terminal("mine-chat.exe") && !is_terminal("windowsterminal.exe"));
+    fn today_began_less_than_a_day_and_an_hour_ago() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        // An hour more, where the clock was put back that night.
+        assert!(midnight() <= now && now - midnight() < 25 * 3_600_000 && midnight() % 900_000 == 0, "{}", midnight());
     }
 }

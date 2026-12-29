@@ -1,4 +1,5 @@
-//! Reads the open conversations once a second, in a thread of its own, while the window can be seen.
+//! Reads all there is to show while the window can be seen, in threads of its own: the open conversations, this PC and
+//! the limits, and what was used today.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -6,60 +7,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::claude::{self, Log, Note, Settings};
+use crate::counts::{self, Counts};
+use crate::homes::{Home, Homes};
+use crate::limits::Limits;
 use crate::look::{Read, Row, Talk, heading, row};
+use crate::pc::Pc;
 use crate::sys;
+use crate::top::{Cell, Counted, Limit, Part};
 
 const EVERY: Duration = Duration::from_secs(1);
 /// A log that is not there yet or cannot be read, and the settings.
 const SELDOM: Duration = Duration::from_secs(5);
-
-/// A folder Claude Code keeps its things in: one for each account.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Home {
-    pub dir: PathBuf,
-    /// `.claude.json`: in it, or beside it if it is the usual one.
-    pub own: PathBuf,
-}
-
-impl Home {
-    fn at(dir: PathBuf) -> Home {
-        Home { own: dir.join(".claude.json"), dir }
-    }
-}
-
-/// The usual folder, the one the environment names, and those of Headroom's accounts.
-pub fn homes(user: &Path, named: Option<PathBuf>, accounts: &str) -> Vec<Home> {
-    let mut all = vec![Home { dir: user.join(".claude"), own: user.join(".claude.json") }];
-    for d in named.into_iter().chain(account_dirs(accounts, user)) {
-        // The same folder may be written in more than one way.
-        let one = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned()).to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
-        if d.is_absolute() && all.iter().all(|h| one(&h.dir) != one(&d)) {
-            all.push(Home::at(d));
-        }
-    }
-    all
-}
-
-/// `dir = "…"` under each `[[claude]]` of accounts.toml.
-fn account_dirs(toml: &str, user: &Path) -> Vec<PathBuf> {
-    let (mut mine, mut dirs) = (false, Vec::new());
-    for l in toml.lines().map(str::trim) {
-        if l.starts_with('[') {
-            mine = l.split('#').next().unwrap_or_default().replace(' ', "") == "[[claude]]";
-        } else if let Some((k, v)) = l.split_once('=').filter(|(k, _)| mine && k.trim() == "dir") {
-            let _ = k;
-            let v = v.trim();
-            let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) else { continue };
-            let Some(end) = v[1..].find(q) else { continue };
-            let s = if q == '"' { v[1..=end].replace("\\\\", "\\") } else { v[1..=end].to_owned() };
-            dirs.push(match s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-                Some(rest) => user.join(rest),
-                None => PathBuf::from(s),
-            });
-        }
-    }
-    dirs
-}
 
 enum Kept {
     Open(Log),
@@ -166,7 +124,7 @@ fn follow(logs: &mut HashMap<(usize, String), Kept>, key: (usize, String), home:
     read
 }
 
-/// All there is to show.
+/// The open conversations.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
     /// Nothing was read yet.
@@ -175,47 +133,135 @@ pub struct Shown {
     pub rows: Vec<Row>,
 }
 
-/// What the window and the reading thread share.
+/// What is another than before; each none if it is not.
+#[derive(Debug, Default)]
+pub struct News {
+    pub talks: Option<Shown>,
+    pub system: Option<Vec<Cell>>,
+    pub limits: Option<Vec<Limit>>,
+    /// None in it: neither Claude Code nor Codex keeps records here.
+    pub counted: Option<Option<Counted>>,
+}
+
+/// What the window and the reading threads share.
 #[derive(Default)]
 pub struct Watch {
-    seen: Mutex<bool>,
+    /// What of it can be seen now: the conversations, and each of `PARTS`.
+    seen: Mutex<Seen>,
     wake: Condvar,
-    news: Mutex<Option<Shown>>,
+    news: Mutex<News>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub talks: bool,
+    pub parts: [bool; 4],
+}
+
+impl Seen {
+    fn any(&self, of: &[Part]) -> bool {
+        of.iter().any(|p| self.parts[*p as usize])
+    }
+}
+
+/// Puts `new` where the window takes it from, if it is another than the last.
+fn put<T: Clone + PartialEq>(last: &mut Option<T>, new: T, to: &mut Option<T>) -> bool {
+    let other = last.as_ref() != Some(&new);
+    if other {
+        *last = Some(new.clone());
+        *to = Some(new);
+    }
+    other
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 impl Watch {
-    /// `homes`: asked for in the reading thread, as a folder may be slow to answer. `tell`: called when there is
+    /// `homes`: asked for in the reading threads, as a folder may be slow to answer. `tell`: called when there is
     /// something else to show.
-    pub fn start(homes: impl FnOnce() -> Vec<Home> + Send + 'static, tell: impl Fn() + Send + 'static) -> Arc<Watch> {
+    pub fn start(homes: impl Fn() -> Homes + Send + Sync + 'static, tell: impl Fn() + Send + Sync + 'static) -> Arc<Watch> {
         let w = Arc::new(Watch::default());
+        let (homes, tell) = (Arc::new(homes), Arc::new(tell));
+        // What is slow holds nothing else up.
+        let (own, h, t) = (w.clone(), homes.clone(), tell.clone());
+        std::thread::spawn(move || own.talks(Reader::new(h().claude), &*t));
+        let (own, t) = (w.clone(), tell.clone());
+        std::thread::spawn(move || own.system(&*t));
+        let (own, h, t) = (w.clone(), homes.clone(), tell.clone());
+        std::thread::spawn(move || own.limits(Limits::new(&h()), &*t));
         let own = w.clone();
-        std::thread::spawn(move || own.run(Reader::new(homes()), tell));
+        std::thread::spawn(move || own.counts(Counts::new(&homes()), &*tell));
         w
     }
 
-    fn run(&self, mut reader: Reader, tell: impl Fn()) {
-        let mut last: Option<Shown> = None;
+    /// Does `each` again and again while what it is for can be seen; it says after how long.
+    fn turns(&self, is: impl Fn(&Seen) -> bool, mut each: impl FnMut() -> Duration) {
         loop {
             let mut seen = self.seen.lock().unwrap();
-            while !*seen {
+            while !is(&seen) {
                 seen = self.wake.wait(seen).unwrap();
             }
             drop(seen);
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-            let talks = reader.talks(|pid, from| sys::started(pid).is_some_and(|t| if from == 0 { sys::like_claude(pid) } else { t == from }));
-            let shown = Shown { waits: false, heading: heading(&talks), rows: talks.iter().map(|t| row(t, now)).collect() };
-            if last.as_ref() != Some(&shown) {
-                *self.news.lock().unwrap() = Some(shown.clone());
-                last = Some(shown);
-                tell();
-            }
+            let every = each();
             let seen = self.seen.lock().unwrap();
-            let _ = self.wake.wait_timeout_while(seen, EVERY, |s| *s).unwrap();
+            let _ = self.wake.wait_timeout_while(seen, every, |s| is(s)).unwrap();
         }
     }
 
-    /// Whether the window can be seen: nothing is read while it cannot.
-    pub fn seen(&self, is: bool) {
+    fn talks(&self, mut reader: Reader, tell: &dyn Fn()) {
+        let mut last = None;
+        self.turns(|s| s.talks, || {
+            let talks = reader.talks(|pid, from| sys::started(pid).is_some_and(|t| if from == 0 { sys::like_claude(pid) } else { t == from }));
+            let now = now();
+            let shown = Shown { waits: false, heading: heading(&talks), rows: talks.iter().map(|t| row(t, now)).collect() };
+            if put(&mut last, shown, &mut self.news.lock().unwrap().talks) {
+                tell();
+            }
+            EVERY
+        });
+    }
+
+    fn system(&self, tell: &dyn Fn()) {
+        let (mut last, mut pc) = (None, None);
+        self.turns(|s| s.any(&[Part::System]), || {
+            let pc = pc.get_or_insert_with(Pc::new);
+            let cells = pc.read();
+            if put(&mut last, cells, &mut self.news.lock().unwrap().system) {
+                tell();
+            }
+            pc.next()
+        });
+    }
+
+    fn limits(&self, mut limits: Limits, tell: &dyn Fn()) {
+        let mut last = None;
+        self.turns(|s| s.any(&[Part::Limits]), || {
+            if put(&mut last, limits.read(now()), &mut self.news.lock().unwrap().limits) {
+                tell();
+            }
+            SELDOM
+        });
+    }
+
+    fn counts(&self, mut counts: Counts, tell: &dyn Fn()) {
+        let mut last = None;
+        // There is room for it before all of it was read.
+        if put(&mut last, counts.first(), &mut self.news.lock().unwrap().counted) {
+            tell();
+        }
+        self.turns(|s| s.any(&[Part::Speed, Part::Today]), || {
+            let c = counts.read(sys::midnight());
+            if put(&mut last, c, &mut self.news.lock().unwrap().counted) {
+                tell();
+            }
+            counts::EVERY
+        });
+    }
+
+    /// Nothing is read of what cannot be seen.
+    pub fn seen(&self, is: Seen) {
         let mut s = self.seen.lock().unwrap();
         if *s != is {
             *s = is;
@@ -223,8 +269,8 @@ impl Watch {
         }
     }
 
-    pub fn take(&self) -> Option<Shown> {
-        self.news.lock().unwrap().take()
+    pub fn take(&self) -> News {
+        std::mem::take(&mut self.news.lock().unwrap())
     }
 }
 
@@ -256,7 +302,7 @@ mod tests {
         write(c.join("projects\\C--w\\a.jsonl"), &answer(100_000));
         // Not where it would be put by its folder.
         write(c.join("projects\\elsewhere\\c.jsonl"), &answer(5_000));
-        let mut r = Reader::new(homes(&dir, None, ""));
+        let mut r = Reader::new(crate::homes::homes(&dir, Default::default()).claude);
         let alive = |pid: u32, from: u64| pid != 2 && from == pid as u64 * 10;
         let used = |t: &[Talk]| -> Vec<(String, Option<u64>)> {
             t.iter().map(|t| (t.note.name.clone(), if let Read::Said(n) = &t.log { n.used } else { None })).collect()
@@ -285,13 +331,5 @@ mod tests {
         assert_eq!(r.logs.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(r.talks(alive).is_empty());
-    }
-
-    #[test]
-    fn each_accounts_folder_is_looked_in_once() {
-        let u = Path::new("C:\\Users\\me");
-        let toml = "[[codex]]\ndir = 'D:/codex'\n[[ claude ]] # 회사\nname = \"work\"\ndir = \"D:\\\\claude\"\n[[claude]]\ndir = \"~/.claude\"\n[[claude]]\ndir=~\n[other]\ndir = 'D:/no'\n";
-        let all: Vec<PathBuf> = homes(u, Some("D:\\claude".into()), toml).into_iter().map(|h| h.dir).collect();
-        assert_eq!(all, [u.join(".claude"), "D:\\claude".into()]);
     }
 }

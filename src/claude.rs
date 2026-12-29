@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::follow::Follow;
+use crate::follow::{Follow, has};
 
 /// Claude Code compacts this far before its window is full: "on auto at 400K, compaction runs at about 367K"
 /// (code.claude.com/docs/en/model-config).
@@ -116,10 +116,6 @@ struct Usage {
     input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
-}
-
-fn has(line: &[u8], what: &str) -> bool {
-    memchr::memmem::find(line, what.as_bytes()).is_some()
 }
 
 impl Now {

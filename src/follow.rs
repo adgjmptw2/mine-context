@@ -25,6 +25,12 @@ pub struct Follow {
     part: Vec<u8>,
     /// In a line that is too long: nothing is kept up to its end.
     skipping: bool,
+    /// Grown by more than this at once, it is started again from its end.
+    far: u64,
+}
+
+pub fn has(line: &[u8], what: &str) -> bool {
+    memchr::memmem::find(line, what.as_bytes()).is_some()
 }
 
 fn open(path: &Path) -> io::Result<File> {
@@ -55,10 +61,16 @@ impl Follow {
                     at: from + buf.len() as u64,
                     part: if whole { buf[end..].to_vec() } else { Vec::new() },
                     skipping: !whole,
+                    far: FAR,
                 });
             }
             back *= 2;
         }
+    }
+
+    /// All of it, from its first line on, however long: a piece at a time, with the first `more`.
+    pub fn whole(path: &Path) -> Follow {
+        Follow { path: path.to_owned(), at: 0, part: Vec::new(), skipping: false, far: u64::MAX }
     }
 
     pub fn path(&self) -> &Path {
@@ -70,7 +82,7 @@ impl Follow {
     pub fn more(&mut self, mut each: impl FnMut(&[u8])) -> io::Result<bool> {
         let mut f = open(&self.path)?;
         let size = f.metadata()?.len();
-        if size < self.at || size - self.at > FAR {
+        if size < self.at || size - self.at > self.far {
             return Ok(false);
         }
         if size == self.at {
@@ -88,7 +100,7 @@ impl Follow {
             left -= n as u64;
             self.at += n as u64;
             let mut rest = &buf[..n];
-            while let Some(i) = rest.iter().position(|b| *b == b'\n') {
+            while let Some(i) = memchr::memchr(b'\n', rest) {
                 if !std::mem::take(&mut self.skipping) {
                     if self.part.is_empty() {
                         each(&rest[..i]);
@@ -108,8 +120,8 @@ impl Follow {
                 }
             }
         }
-        // A long line's room is not kept for the short ones after it.
-        if self.part.is_empty() && self.part.capacity() > CHUNK {
+        // There are many logs: a line's room is not kept for the ones after it.
+        if self.part.is_empty() {
             self.part = Vec::new();
         }
         Ok(true)

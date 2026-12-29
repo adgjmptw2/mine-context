@@ -1,24 +1,21 @@
 //! The window: drawn anew only when something in it is another than before.
 
+mod draw;
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::{D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::{SetWindowTheme, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_POP, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -27,8 +24,10 @@ use windows::core::{PCSTR, PCWSTR, Result, w};
 
 use crate::dock::{self, Rect, Screen};
 use crate::keep::{Keep, LEAST, WIDTH};
-use crate::look::Tone;
-use crate::watch::{Home, Shown, Watch};
+use crate::homes::Homes;
+use crate::look::many;
+use crate::top::{Cell as PcCell, Counted, Limit, PARTS, Part, Place, lay};
+use crate::watch::{Seen, Shown, Watch};
 use crate::{start_up, sys};
 
 const HEAD: f32 = 36.;
@@ -40,15 +39,16 @@ const BUTTON: f32 = 32.;
 /// Its edge, to make it larger or smaller by.
 const EDGE: f32 = 6.;
 /// As high as it gets by itself.
-const MOST: f32 = 640.;
-const GAP: f32 = 4.;
+const MOST: f32 = 760.;
+/// What it says when there is no conversation needs this much.
+const NONE: f32 = 88.;
 
 const NEWS: u32 = WM_APP + 1;
 /// Started again: here it is.
 pub const COME: u32 = WM_APP + 2;
-/// The terminal was moved, closed, minimized…
-const TERMINAL: u32 = WM_APP + 3;
-const LOOK_FOR_IT: usize = 1;
+/// It is to be put in its place.
+const SETTLE: u32 = WM_APP + 3;
+const LOOK: usize = 1;
 const STILL_READS: usize = 2;
 
 const BACK: u32 = 0x15181d;
@@ -66,9 +66,13 @@ const NEAR: u32 = 0xe57c70;
 enum Hit {
     #[default]
     None,
+    /// Puts what is over the conversations away.
+    Fold,
     Pin,
     Menu,
     Close,
+    /// One of those over the conversations, in the order they are laid.
+    Cell(usize),
     Row(usize),
 }
 
@@ -107,6 +111,11 @@ struct Ui {
     paint: RefCell<Option<Paint>>,
     dpi: Cell<f32>,
     shown: RefCell<Option<Shown>>,
+    system: RefCell<Option<Vec<PcCell>>>,
+    limits: RefCell<Option<Vec<Limit>>>,
+    counted: RefCell<Option<Option<Counted>>>,
+    /// It has waited long enough for all of it.
+    late: Cell<bool>,
     scroll: Cell<f32>,
     hot: Cell<Hit>,
     /// With whose row it is: another may have come in its place before the button is let go.
@@ -114,13 +123,7 @@ struct Ui {
     inside: Cell<bool>,
     keep: RefCell<Keep>,
     data: PathBuf,
-    /// The terminal it stays next to, and what tells of its moves.
-    term: Cell<Option<(HWND, u32)>>,
-    hooks: RefCell<Vec<HWINEVENTHOOK>>,
-    /// Minimized (by the user: with the terminal it is hidden).
     down: Cell<bool>,
-    /// Now next to it, not where the user put it.
-    at_side: Cell<bool>,
     /// It is being put somewhere: a screen's other scale is already reckoned with.
     placing: Cell<bool>,
     /// Where it was put last, and the screens there were.
@@ -152,7 +155,7 @@ fn area(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
 }
 
-pub fn run(class: &str, data: PathBuf, homes: impl FnOnce() -> Vec<Home> + Send + 'static) -> Result<()> {
+pub fn run(class: &str, data: PathBuf, homes: impl Fn() -> Homes + Send + Sync + 'static) -> Result<()> {
     unsafe {
         dark_menus();
         let me: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -232,16 +235,17 @@ impl Ui {
                 paint: RefCell::new(None),
                 dpi: Cell::new(GetDpiForWindow(hwnd).max(96) as f32 / 96.),
                 shown: RefCell::new(None),
+                system: RefCell::new(None),
+                limits: RefCell::new(None),
+                counted: RefCell::new(None),
+                late: Cell::new(false),
                 scroll: Cell::new(0.),
                 hot: Cell::default(),
                 pressed: RefCell::default(),
                 inside: Cell::new(false),
                 keep: RefCell::new(keep),
                 data,
-                term: Cell::new(None),
-                hooks: RefCell::default(),
                 down: Cell::new(false),
-                at_side: Cell::new(false),
                 placing: Cell::new(false),
                 placed: Cell::new(None),
                 screens: RefCell::default(),
@@ -251,7 +255,7 @@ impl Ui {
         }
     }
 
-    fn begin(&self, me: HINSTANCE, homes: impl FnOnce() -> Vec<Home> + Send + 'static) {
+    fn begin(&self, me: HINSTANCE, homes: impl Fn() -> Homes + Send + Sync + 'static) {
         unsafe {
             let on = 1i32;
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const on).cast(), 4);
@@ -273,16 +277,16 @@ impl Ui {
             let _ = PostMessageW(Some(HWND(to as _)), NEWS, WPARAM(0), LPARAM(0));
         }));
         self.watching(true);
-        self.follow();
         unsafe {
-            SetTimer(Some(self.hwnd), LOOK_FOR_IT, 2000, None);
+            SetTimer(Some(self.hwnd), LOOK, 2000, None);
             SetTimer(Some(self.hwnd), STILL_READS, 1000, None);
         }
     }
 
     fn watching(&self, is: bool) {
         if let Some(w) = self.watch.borrow().as_ref() {
-            w.seen(is);
+            let k = self.keep.borrow();
+            w.seen(Seen { talks: is, parts: PARTS.map(|p| is && !k.folded && k.shows(p)) });
         }
     }
 
@@ -293,6 +297,15 @@ impl Ui {
     fn redraw(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Only this part of it.
+    fn redraw_at(&self, a: D2D_RECT_F) {
+        let d = self.dpi.get();
+        let r = RECT { left: (a.left * d) as i32, top: (a.top * d) as i32, right: (a.right * d).ceil() as i32, bottom: (a.bottom * d).ceil() as i32 };
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&r), false);
         }
     }
 
@@ -311,58 +324,59 @@ impl Ui {
         self.shown.borrow().as_ref().map_or(0, |s| s.rows.len())
     }
 
-    fn content(&self) -> f32 {
-        let n = self.count();
-        if n == 0 { HEAD + 88. } else { HEAD + HEADING + n as f32 * ROW + FOOT }
+    /// How many each of `PARTS` has, whether there is room for them or not; `all`: also when they are put away.
+    fn cells(&self, all: bool) -> [usize; 4] {
+        let k = self.keep.borrow();
+        let counted = self.counted.borrow();
+        let counted = counted.as_ref().and_then(|c| c.as_ref());
+        PARTS.map(|p| {
+            if !k.shows(p) || (k.folded && !all) {
+                return 0;
+            }
+            match p {
+                Part::Speed => counted.is_some_and(|c| c.speed.is_some()) as usize,
+                Part::System => self.system.borrow().as_ref().map_or(0, Vec::len),
+                Part::Limits => self.limits.borrow().as_ref().map_or(0, Vec::len),
+                Part::Today => counted.is_some() as usize,
+            }
+        })
     }
 
-    /// Puts it where it belongs: next to the terminal, or where the user put it.
+    /// What is over the conversations now, and how high it is. Two of them are always seen under it.
+    fn top(&self) -> (Vec<Place>, f32) {
+        let (w, h) = self.size();
+        lay(w, h - HEAD - if self.count() == 0 { NONE - 8. } else { HEADING + self.count().min(2) as f32 * ROW }, self.cells(false))
+    }
+
+    /// How high it would be with all of it in sight.
+    fn content(&self, w: f32) -> f32 {
+        let n = self.count();
+        HEAD + lay(w, f32::INFINITY, self.cells(false)).1 + if n == 0 { NONE } else { HEADING + n as f32 * ROW + FOOT }
+    }
+
+    /// Whether all there is to show was read once: it opens as high as it stays.
+    fn ready(&self) -> bool {
+        let k = self.keep.borrow();
+        self.shown.borrow().is_some() && (self.late.get() || ((self.system.borrow().is_some() || !k.system) && (self.limits.borrow().is_some() || !k.limits) && (self.counted.borrow().is_some() || !(k.speed || k.today))))
+    }
+
+    /// Puts it where it belongs.
     fn settle(&self) {
         // Minimized by the user it stays so; it is put in its place when it comes up again (WM_SIZE).
-        if self.held.get().is_some() || self.shown.borrow().is_none() || unsafe { IsIconic(self.hwnd) }.as_bool() {
+        if self.held.get().is_some() || !self.ready() || unsafe { IsIconic(self.hwnd) }.as_bool() {
             return;
         }
         let k = self.keep.borrow().clone();
         let screens = sys::screens();
-        let size = (k.width.max(LEAST.0), k.height.unwrap_or(self.content().min(MOST)).max(LEAST.1));
-        let mut gone = false;
+        let w = k.width.max(LEAST.0);
+        let size = (w, k.height.unwrap_or(self.content(w).min(MOST)).max(LEAST.1));
         *self.screens.borrow_mut() = screens.clone();
-        let side = self.term.get().filter(|(t, pid)| k.beside && sys::pid_of(*t) == *pid).and_then(|(t, _)| {
-            if unsafe { IsIconic(t).as_bool() || !IsWindowVisible(t).as_bool() } || sys::cloaked(t) {
-                gone = true;
-                return None;
-            }
-            if unsafe { IsZoomed(t) }.as_bool() {
-                return None;
-            }
-            Some((t, dock::beside(sys::frame(t)?, &screens, size, GAP)?))
-        });
+        // No screen at all for now (asleep, being plugged in).
+        let Some(r) = dock::alone(k.at, size, &screens, 24.) else { return };
         unsafe {
-            if gone && self.at_side.get() {
-                // Minimized, or on another desktop: it goes with it.
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                return;
-            }
-            if self.at_side.replace(side.is_some()) != side.is_some() {
-                self.redraw();
-            }
-            let own = dock::alone(k.at, size, &screens, 24.);
-            let (r, after) = match side {
-                Some((t, r)) => (r, t),
-                None => {
-                    // No screen at all for now (asleep, being plugged in).
-                    let Some(r) = own else { return };
-                    (r, if k.on_top { HWND_TOPMOST } else { HWND_NOTOPMOST })
-                }
-            };
             let top = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-            let mut flags = SWP_NOACTIVATE;
-            if side.is_some() && top {
-                // Behind the terminal it can only go once it is not over everything.
-                let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            } else if side.is_none() && top == k.on_top {
-                flags |= SWP_NOZORDER;
-            }
+            let after = if k.on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let flags = if top == k.on_top { SWP_NOACTIVATE | SWP_NOZORDER } else { SWP_NOACTIVATE };
             self.placing.set(true);
             let _ = SetWindowPos(self.hwnd, Some(after), r.l, r.t, r.w(), r.h(), flags | SWP_SHOWWINDOW);
             self.placing.set(false);
@@ -379,7 +393,7 @@ impl Ui {
 
     /// Moved with the keys (Win+Shift+arrow) or by another program: that is where the user put it, too.
     fn moved(&self) {
-        let own = self.placing.get() || self.held.get().is_some() || self.at_side.get();
+        let own = self.placing.get() || self.held.get().is_some();
         let Some(last) = self.placed.get().filter(|_| !own && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }) else { return };
         let Some(r) = self.rect().filter(|r| (r.l, r.t) != (last.l, last.t)) else { return };
         let screens = sys::screens();
@@ -391,51 +405,6 @@ impl Ui {
         let r = dock::whole(r, &screens);
         self.keep.borrow_mut().at = Some((r.l, r.t));
         self.save();
-    }
-
-    /// Finds the terminal, and asks to be told of its moves.
-    fn follow(&self) {
-        let now = if self.keep.borrow().beside {
-            // The number of a window that is gone may be given to another program's.
-            self.term.get().filter(|(t, pid)| unsafe { IsWindow(Some(*t)) }.as_bool() && sys::pid_of(*t) == *pid).or_else(|| sys::terminal().map(|t| (t, sys::pid_of(t))).filter(|(_, pid)| *pid != 0))
-        } else {
-            None
-        };
-        if now == self.term.get() && (now.is_none() || !self.hooks.borrow().is_empty()) {
-            return;
-        }
-        self.unhook();
-        self.term.set(now);
-        if let Some((_, pid)) = now {
-            unsafe extern "system" fn told(_: HWINEVENTHOOK, _: u32, w: HWND, object: i32, child: i32, _: u32, _: u32) {
-                if object == OBJID_WINDOW.0 && child == 0 && ui().is_some_and(|u| u.term.get().is_some_and(|(t, _)| t == w)) {
-                    // Many come at once: one answer is enough for all that wait.
-                    let u = ui().unwrap();
-                    let mut m = MSG::default();
-                    unsafe {
-                        if !PeekMessageW(&mut m, Some(u.hwnd), TERMINAL, TERMINAL, PM_NOREMOVE).as_bool() {
-                            let _ = PostMessageW(Some(u.hwnd), TERMINAL, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                }
-            }
-            let mut hooks = self.hooks.borrow_mut();
-            for (from, to) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)] {
-                let h = unsafe { SetWinEventHook(from, to, None, Some(told), pid, 0, WINEVENT_OUTOFCONTEXT) };
-                if !h.is_invalid() {
-                    hooks.push(h);
-                }
-            }
-        }
-        self.settle();
-    }
-
-    fn unhook(&self) {
-        for h in self.hooks.borrow_mut().drain(..) {
-            unsafe {
-                let _ = UnhookWinEvent(h);
-            }
-        }
     }
 
     /// The user let go of it.
@@ -453,32 +422,47 @@ impl Ui {
             if higher {
                 k.height = Some(h);
             }
-            let moved = (r.l - from.l).abs().max((r.t - from.t).abs());
-            // Taken away from the terminal's side; a little is a slip of the hand.
-            if self.at_side.get() && !wider && !higher && moved > self.px(24.) {
-                k.beside = false;
-            }
-            if !(k.beside && self.at_side.get()) && moved > 0 {
+            if (r.l, r.t) != (from.l, from.t) {
                 let r = dock::whole(r, &sys::screens());
                 k.at = Some((r.l, r.t));
             }
         }
         self.save();
-        self.follow();
         self.settle();
     }
 
     // ---- what it says ----
 
     fn news(&self) {
-        let Some(s) = self.watch.borrow().as_ref().and_then(|w| w.take()) else { return };
-        let before = self.shown.borrow().as_ref().map(|s| s.rows.len());
-        let n = s.rows.len();
-        *self.shown.borrow_mut() = Some(s);
-        if before != Some(n) {
-            self.settle();
+        let Some(n) = self.watch.borrow().as_ref().map(|w| w.take()) else { return };
+        let before = (self.ready(), self.count(), self.cells(false));
+        let new = [n.counted.is_some(), n.system.is_some(), n.limits.is_some(), n.counted.is_some()];
+        let talks = n.talks.is_some();
+        if n.talks.is_some() {
+            *self.shown.borrow_mut() = n.talks;
         }
-        self.redraw();
+        if n.system.is_some() {
+            *self.system.borrow_mut() = n.system;
+        }
+        if n.limits.is_some() {
+            *self.limits.borrow_mut() = n.limits;
+        }
+        if n.counted.is_some() {
+            *self.counted.borrow_mut() = n.counted;
+        }
+        if before != (self.ready(), self.count(), self.cells(false)) {
+            self.settle();
+            self.redraw();
+        } else {
+            let (places, high) = self.top();
+            for p in places.iter().filter(|p| new[p.part as usize]) {
+                self.redraw_at(area(p.l, HEAD + p.t, p.r, HEAD + p.b));
+            }
+            if talks {
+                let (w, h) = self.size();
+                self.redraw_at(area(0., HEAD + high, w, h));
+            }
+        }
         self.hover(None);
     }
 
@@ -492,7 +476,7 @@ impl Ui {
 
     /// The rows' part of the window: from its top to its bottom.
     fn list(&self) -> (f32, f32) {
-        (HEAD + HEADING, self.size().1)
+        (HEAD + self.top().1 + HEADING, self.size().1)
     }
 
     fn scroll_to(&self, to: f32) {
@@ -509,9 +493,13 @@ impl Ui {
         let button = |n: f32| area(w - PAD / 2. - BUTTON * n, 2., w - PAD / 2. - BUTTON * (n - 1.), HEAD - 2.);
         match h {
             Hit::None => area(0., 0., 0., 0.),
+            // Nothing to put away: no button for it.
+            Hit::Fold if self.cells(true) == [0; 4] => area(0., 0., 0., 0.),
+            Hit::Fold => button(4.),
             Hit::Pin => button(3.),
             Hit::Menu => button(2.),
             Hit::Close => button(1.),
+            Hit::Cell(i) => self.top().0.get(i).map_or(area(0., 0., 0., 0.), |p| area(p.l, HEAD + p.t, p.r, HEAD + p.b)),
             Hit::Row(i) => {
                 let (t, b) = self.list();
                 let y = t + i as f32 * ROW - self.scroll.get();
@@ -522,7 +510,8 @@ impl Ui {
 
     fn hit(&self, x: f32, y: f32) -> Hit {
         let rows = (0..self.count()).map(Hit::Row);
-        [Hit::Pin, Hit::Menu, Hit::Close].into_iter().chain(rows).find(|h| {
+        let cells = (0..self.top().0.len()).map(Hit::Cell);
+        [Hit::Fold, Hit::Pin, Hit::Menu, Hit::Close].into_iter().chain(cells).chain(rows).find(|h| {
             let a = self.part(*h);
             x >= a.left && x < a.right && y >= a.top && y < a.bottom
         }).unwrap_or_default()
@@ -557,11 +546,13 @@ impl Ui {
         }
         let text = match hot {
             Hit::None => String::new(),
-            Hit::Pin if self.at_side.get() => "터미널 옆에서는 터미널과 함께 앞뒤로 움직여요".into(),
+            Hit::Fold if self.keep.borrow().folded => "위쪽 펼치기".into(),
+            Hit::Fold => "위쪽 접기 (대화만 보기)".into(),
             Hit::Pin if self.keep.borrow().on_top => "항상 위에 보이는 중 (누르면 풀기)".into(),
             Hit::Pin => "항상 위에 보이기".into(),
             Hit::Menu => "설정".into(),
             Hit::Close => "끄기".into(),
+            Hit::Cell(i) => self.top().0.get(i).map(|p| self.tip_of(p)).unwrap_or_default(),
             Hit::Row(i) => self.shown.borrow().as_ref().and_then(|s| Some(s.rows.get(i)?.tip.clone())).unwrap_or_default(),
         };
         let a = self.part(hot);
@@ -571,6 +562,23 @@ impl Ui {
         }
         self.tool(TTM_NEWTOOLRECTW, r, &text);
         self.tool(TTM_UPDATETIPTEXTW, r, &text);
+    }
+
+    fn tip_of(&self, p: &Place) -> String {
+        let counted = self.counted.borrow();
+        let counted = counted.as_ref().and_then(|c| c.as_ref());
+        match p.part {
+            Part::Speed => "Claude의 답이 1초에 몇 토큰씩 나오는지 (답 하나가 점 하나)\r\n숫자는 마지막 답 5개의 가운데 값이고, 생각하는 시간도 들어 있어요\r\n답이 끝나야 기록되니 지금 나오는 답은 아직 없어요".into(),
+            Part::System => self.system.borrow().as_ref().and_then(|s| Some(s.get(p.cell)?.tip.clone())).unwrap_or_default(),
+            Part::Limits => self.limits.borrow().as_ref().and_then(|s| Some(s.get(p.cell)?.tip.clone())).unwrap_or_default(),
+            Part::Today => counted.map_or(String::new(), |c| {
+                let mut all = vec!["오늘 0시부터 쓴 토큰. 캐시에서 다시 읽은 것도 들어 있어요".to_owned()];
+                all.push(format!("Claude {} (출력 {})", many(c.claude.all), many(c.claude.out)));
+                all.extend(c.codex.map(|u| format!("Codex {} (출력 {})", many(u.all), many(u.out))));
+                all.push("AGY와 OpenCode는 들어 있지 않아요".into());
+                all.join("\r\n")
+            }),
+        }
     }
 
     fn tool(&self, what: u32, rect: RECT, text: &str) {
@@ -585,15 +593,16 @@ impl Ui {
 
     fn click(&self, h: Hit) {
         match h {
-            Hit::None => {}
-            Hit::Pin if self.at_side.get() => {}
+            Hit::None | Hit::Cell(_) => {}
+            Hit::Fold => {
+                let f = self.keep.borrow().folded;
+                self.keep.borrow_mut().folded = !f;
+                self.changed();
+            }
             Hit::Pin => {
                 let on = !self.keep.borrow().on_top;
                 self.keep.borrow_mut().on_top = on;
-                self.save();
-                self.settle();
-                self.redraw();
-                self.hover(None);
+                self.changed();
             }
             Hit::Menu => {
                 let a = self.part(Hit::Menu);
@@ -619,12 +628,23 @@ impl Ui {
         }
     }
 
+    /// Something was chosen: kept, and seen.
+    fn changed(&self) {
+        self.save();
+        self.watching(self.visible());
+        self.settle();
+        self.scroll_to(self.scroll.get());
+        self.redraw();
+        self.hover(None);
+    }
+
     fn menu(&self, at: POINT) {
         const TOP: usize = 1;
-        const BESIDE: usize = 2;
-        const SIZE: usize = 3;
-        const START: usize = 4;
-        const END: usize = 5;
+        const SIZE: usize = 2;
+        const START: usize = 3;
+        const END: usize = 4;
+        /// And one for each of `PARTS` from here on.
+        const PART: usize = 10;
         let k = self.keep.borrow().clone();
         let chosen = unsafe {
             let Ok(m) = CreatePopupMenu() else { return };
@@ -634,13 +654,24 @@ impl Ui {
             let line = || {
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
             };
-            add(TOP, w!("항상 위에 보이기"), k.on_top);
-            if self.at_side.get() {
-                let _ = EnableMenuItem(m, TOP as u32, MF_GRAYED);
+            for (i, p) in PARTS.into_iter().enumerate() {
+                // There is nothing to show without it.
+                let missing = p == Part::Limits && self.limits.borrow().as_ref().is_some_and(|l| l.is_empty());
+                let text = match p {
+                    Part::Speed => w!("답 속도 보이기"),
+                    Part::System => w!("PC 상태 보이기"),
+                    Part::Limits if missing => w!("사용 한도 보이기 (Headroom 기록이 없음)"),
+                    Part::Limits => w!("사용 한도 보이기"),
+                    Part::Today => w!("오늘 쓴 토큰 보이기"),
+                };
+                add(PART + i, text, k.shows(p) && !k.folded);
+                if missing {
+                    let _ = EnableMenuItem(m, (PART + i) as u32, MF_GRAYED);
+                }
             }
-            add(BESIDE, w!("마인터미널 옆에 붙어 다니기 (최대화가 아닐 때)"), k.beside);
-            add(SIZE, w!("크기 처음대로"), false);
             line();
+            add(TOP, w!("항상 위에 보이기"), k.on_top);
+            add(SIZE, w!("크기 처음대로"), false);
             add(START, w!("윈도우를 켤 때 함께 켜기"), start_up::is_on());
             line();
             add(END, w!("끄기"), false);
@@ -656,185 +687,24 @@ impl Ui {
         };
         match chosen {
             TOP => return self.click(Hit::Pin),
-            BESIDE => {
-                self.keep.borrow_mut().beside = !k.beside;
-                self.save();
-                self.follow();
-            }
             SIZE => {
                 let mut k = self.keep.borrow_mut();
                 (k.width, k.height) = (WIDTH, None);
-                drop(k);
-                self.save();
             }
-            START => start_up::set(!start_up::is_on()),
+            START => return start_up::set(!start_up::is_on()),
             END => return self.click(Hit::Close),
-            _ => return,
-        }
-        self.settle();
-    }
-
-    // ---- drawing ----
-
-    fn draw(&self, dc: HDC) {
-        let mut paint = self.paint.borrow_mut();
-        if paint.is_none() {
-            *paint = self.target().ok();
-        }
-        let Some(p) = paint.as_ref() else { return };
-        let mut r = RECT::default();
-        let done = unsafe {
-            let _ = GetClientRect(self.hwnd, &mut r);
-            p.to.SetDpi(self.dpi.get() * 96., self.dpi.get() * 96.);
-            p.to.BindDC(dc, &r).and_then(|_| {
-                p.to.BeginDraw();
-                p.to.Clear(Some(&rgb(BACK)));
-                self.draw_all(p);
-                p.to.EndDraw(None, None)
-            })
-        };
-        if let Err(e) = done {
-            *paint = None;
-            drop(paint);
-            if e.code() == D2DERR_RECREATE_TARGET {
-                self.redraw();
-            }
-        }
-    }
-
-    fn target(&self) -> Result<Paint> {
-        // Drawn by the processor: a few lines of text now and then do not need the graphics card's 30 MB.
-        let how = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-            ..Default::default()
-        };
-        unsafe {
-            let to = self.d2d.CreateDCRenderTarget(&how)?;
-            let brush = to.CreateSolidColorBrush(&rgb(TEXT), None)?;
-            Ok(Paint { to, brush })
-        }
-    }
-
-    fn text(&self, s: &str, f: &IDWriteTextFormat, most: f32) -> Option<(IDWriteTextLayout, f32, f32)> {
-        let s: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let l = self.dw.CreateTextLayout(&s, f, most.max(0.), 40.).ok()?;
-            let mut m = DWRITE_TEXT_METRICS::default();
-            l.GetMetrics(&mut m).ok()?;
-            Some((l, m.width, m.height))
-        }
-    }
-
-    fn fill(&self, p: &Paint, a: D2D_RECT_F, c: u32) {
-        unsafe {
-            p.brush.SetColor(&rgb(c));
-            p.to.FillRectangle(&a, &p.brush);
-        }
-    }
-
-    /// Writes `s` with its middle at `y`, from `x` on, or up to it. How wide it is.
-    fn write(&self, p: &Paint, s: &str, f: &IDWriteTextFormat, c: u32, x: f32, y: f32, most: f32, to_left: bool) -> f32 {
-        let Some((l, w, h)) = self.text(s, f, most) else { return 0. };
-        unsafe {
-            p.brush.SetColor(&rgb(c));
-            let at = windows_numerics::Vector2 { X: if to_left { x - w } else { x }, Y: y - h / 2. };
-            p.to.DrawTextLayout(at, &l, &p.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        }
-        w
-    }
-
-    fn draw_all(&self, p: &Paint) {
-        let (w, h) = self.size();
-        let hair = 1. / self.dpi.get();
-        let on_top = self.keep.borrow().on_top && !self.at_side.get();
-        self.write(p, "컨텍스트", &self.fonts.title, TEXT, PAD, HEAD / 2., 200., false);
-        for (b, icon) in [(Hit::Pin, if on_top { "\u{E840}" } else { "\u{E718}" }), (Hit::Menu, "\u{E713}"), (Hit::Close, "\u{E8BB}")] {
-            let a = self.part(b);
-            let over = self.hot.get() == b;
-            if over {
-                self.fill(p, a, LINE);
-            }
-            let (l, r) = (a.left, a.right);
-            let color = if over || (b == Hit::Pin && on_top) { TEXT } else { SUB };
-            if let Some((layout, iw, ih)) = self.text(icon, &self.fonts.icon, BUTTON) {
-                unsafe {
-                    p.brush.SetColor(&rgb(color));
-                    p.to.DrawTextLayout(windows_numerics::Vector2 { X: (l + r - iw) / 2., Y: (HEAD - ih) / 2. }, &layout, &p.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            _ => {
+                let Some(p) = chosen.checked_sub(PART).and_then(|i| PARTS.get(i)) else { return };
+                let mut k = self.keep.borrow_mut();
+                if std::mem::take(&mut k.folded) {
+                    // Put away none of them is seen: this one is wanted, and only this one.
+                    PARTS.iter().for_each(|o| *k.part(*o) = o == p);
+                } else {
+                    *k.part(*p) ^= true;
                 }
             }
         }
-        self.fill(p, area(0., HEAD - hair, w, HEAD), LINE);
-        let shown = self.shown.borrow();
-        let Some(s) = shown.as_ref() else { return };
-        if s.rows.is_empty() {
-            let y = HEAD + (h - HEAD) / 2.;
-            let says = if s.waits { ["대화를 읽는 중이에요", "폴더가 늦게 답하고 있어요"] } else { ["열린 Claude 대화가 없어요", "Claude Code를 켜면 여기에 나타나요"] };
-            for (t, c, dy) in [(says[0], TEXT, -10.), (says[1], SUB, 10.)] {
-                if let Some((_, tw, _)) = self.text(t, &self.fonts.small, w - 2. * PAD) {
-                    self.write(p, t, &self.fonts.small, c, (w - tw) / 2., y + dy, w - 2. * PAD, false);
-                }
-            }
-            return;
-        }
-        let y = HEAD + HEADING / 2. + 2.;
-        let used = self.write(p, &s.heading, &self.fonts.small, SUB, w - PAD, y, w / 2., true);
-        self.write(p, "Claude 대화", &self.fonts.small, SUB, PAD, y, w - 3. * PAD - used, false);
-        let (top, bottom) = self.list();
-        unsafe { p.to.PushAxisAlignedClip(&area(0., top, w, bottom), D2D1_ANTIALIAS_MODE_ALIASED) };
-        for (i, r) in s.rows.iter().enumerate() {
-            let y = top + i as f32 * ROW - self.scroll.get();
-            if y + ROW < top || y > bottom {
-                continue;
-            }
-            if self.hot.get() == Hit::Row(i) {
-                self.fill(p, area(0., y, w, y + ROW), OVER);
-            }
-            self.fill(p, area(PAD, y, w - PAD, y + hair), LINE);
-            self.draw_row(p, r, y, w, hair);
-        }
-        let all = s.rows.len() as f32 * ROW + FOOT;
-        let room = bottom - top;
-        if all > room + 0.5 {
-            let len = (room * room / all).max(24.);
-            let at = top + self.scroll.get() / (all - room) * (room - len);
-            self.fill(p, area(w - 4., at, w - 2., at + len), SUB);
-        }
-        unsafe { p.to.PopAxisAlignedClip() };
-    }
-
-    fn draw_row(&self, p: &Paint, r: &crate::look::Row, y: f32, w: f32, hair: f32) {
-        let color = match r.tone {
-            Tone::Calm => CALM,
-            Tone::High => HIGH,
-            Tone::Near => NEAR,
-        };
-        let line = y + 21.;
-        let number = if r.tone == Tone::Calm { TEXT } else { color };
-        let mut right = w - PAD - self.write(p, &r.percent, &self.fonts.percent, number, w - PAD, line, 80., true) - 8.;
-        // The model in its box, unless the name would be left with too little.
-        if let Some((_, tw, _)) = self.text(&r.model, &self.fonts.model, 200.).filter(|(_, tw, _)| *tw > 0. && right - PAD - tw - 20. >= 84.) {
-            let a = area(right - tw - 12., line - 9., right, line + 9.);
-            self.fill(p, a, LINE);
-            self.fill(p, area(a.left + hair, a.top + hair, a.right - hair, a.bottom - hair), BOX);
-            self.write(p, &r.model, &self.fonts.model, SUB, a.left + 6., line, tw + 1., false);
-            right = a.left - 8.;
-        }
-        self.write(p, &r.name, &self.fonts.name, TEXT, PAD, line, right - PAD, false);
-        let bar = y + 37.;
-        self.fill(p, area(PAD, bar, w - PAD, bar + 4.), TRACK);
-        if r.fill > 0. {
-            self.fill(p, area(PAD, bar, PAD + ((w - 2. * PAD) * r.fill).max(2.), bar + 4.), color);
-        }
-        let line = y + 54.;
-        let state = match r.right.as_str() {
-            "작업 중" => TEXT,
-            "확인 대기" => HIGH,
-            _ => SUB,
-        };
-        let used = self.write(p, &r.right, &self.fonts.small, state, w - PAD, line, 90., true);
-        let c = if r.tone == Tone::Near { NEAR } else { SUB };
-        self.write(p, &r.left, &self.fonts.small, c, PAD, line, w - 2. * PAD - used - 8., false);
+        self.changed();
     }
 
     // ---- what Windows says ----
@@ -876,18 +746,18 @@ impl Ui {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = unsafe { BeginPaint(self.hwnd, &mut ps) };
-                self.draw(dc);
+                self.draw(dc, Some(ps.rcPaint));
                 unsafe {
                     let _ = EndPaint(self.hwnd, &ps);
                 }
             }
             // Somebody takes a picture of it.
-            WM_PRINTCLIENT => self.draw(HDC(wp.0 as _)),
+            WM_PRINTCLIENT => self.draw(HDC(wp.0 as _), None),
             WM_SIZE => {
                 let down = wp.0 == SIZE_MINIMIZED as usize;
                 if self.down.replace(down) && !down {
                     unsafe {
-                        let _ = PostMessageW(Some(self.hwnd), TERMINAL, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(self.hwnd), SETTLE, WPARAM(0), LPARAM(0));
                     }
                 }
                 self.scroll_to(self.scroll.get());
@@ -947,7 +817,7 @@ impl Ui {
                 return None;
             }
             // The keys typed go on to where they went before, the terminal most of all.
-            WM_MOUSEACTIVATE if self.keep.borrow().on_top || self.at_side.get() => return Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_MOUSEACTIVATE if self.keep.borrow().on_top => return Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_MOUSEMOVE => {
                 if !self.inside.replace(true) {
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -964,6 +834,15 @@ impl Ui {
             WM_LBUTTONDOWN => {
                 let (x, y) = inside();
                 let h = self.hit(x, y);
+                if let Hit::Cell(_) = h {
+                    // It has a hint and nothing to press: the window is taken hold of there, too.
+                    let mut p = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut p);
+                        SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM((p.y << 16 | p.x & 0xffff) as isize)));
+                    }
+                    return Some(LRESULT(0));
+                }
                 *self.pressed.borrow_mut() = (h, self.whose(h));
                 unsafe { SetCapture(self.hwnd) };
             }
@@ -990,29 +869,21 @@ impl Ui {
                 self.scroll_to(self.scroll.get() - by * ROW);
                 self.hover(None);
             }
-            WM_TIMER if wp.0 == LOOK_FOR_IT => {
-                // Also where it is: a move it was not told of (asleep, a missed event) is made up for.
-                if self.keep.borrow().beside {
-                    self.follow();
-                    self.settle();
-                }
-                self.watching(self.visible());
-            }
+            // On another virtual desktop, or back: nobody tells.
+            WM_TIMER if wp.0 == LOOK => self.watching(self.visible()),
             WM_TIMER if wp.0 == STILL_READS => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), STILL_READS);
                 }
                 // A folder on a drive that does not answer: the window is there all the same.
-                if self.shown.borrow().is_none() {
-                    *self.shown.borrow_mut() = Some(Shown { waits: true, ..Default::default() });
+                if !self.ready() {
+                    self.late.set(true);
+                    self.shown.borrow_mut().get_or_insert_with(|| Shown { waits: true, ..Default::default() });
                     self.settle();
                 }
             }
             NEWS => self.news(),
-            TERMINAL => {
-                self.follow();
-                self.settle();
-            }
+            SETTLE => self.settle(),
             COME => unsafe {
                 if IsIconic(self.hwnd).as_bool() {
                     let _ = ShowWindow(self.hwnd, SW_RESTORE);
@@ -1021,10 +892,7 @@ impl Ui {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(self.hwnd);
             },
-            WM_DESTROY => {
-                self.unhook();
-                unsafe { PostQuitMessage(0) };
-            }
+            WM_DESTROY => unsafe { PostQuitMessage(0) },
             _ => return None,
         }
         Some(LRESULT(0))

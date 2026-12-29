@@ -1,4 +1,4 @@
-//! Where the window goes: where the user put it, or next to Mine Terminal's. Only sums, no windows.
+//! Where the window goes: where the user put it, and always on a screen. Only sums, no windows.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -46,16 +46,6 @@ pub fn screen_of(r: &Rect, screens: &[Screen]) -> Option<Screen> {
 
 /// Lower than this nothing could be read.
 const LOW: f32 = 120.;
-
-/// Next to a terminal that is at `term`, on the same screen: at its right, or at its left. None: there is no room (it
-/// is maximized, say), and it is not covered. `size` and `gap` as on an unscaled screen.
-pub fn beside(term: Rect, screens: &[Screen], size: (f32, f32), gap: f32) -> Option<Rect> {
-    let s = screen_of(&term, screens)?;
-    let (k, w, gap) = (s.work, s.px(size.0), s.px(gap));
-    let t = term.t.max(k.t);
-    let b = (t + s.px(size.1)).min(term.b).min(k.b);
-    [term.r + gap, term.l - gap - w].into_iter().map(|l| Rect::new(l, t, l + w, b)).find(|r| r.l >= k.l && r.r <= k.r && r.h() >= s.px(LOW))
-}
 
 /// All of it on the screen it is mostly on: where it is from now on.
 pub fn whole(r: Rect, screens: &[Screen]) -> Rect {
@@ -110,29 +100,8 @@ mod tests {
     const S: (f32, f32) = (340., 300.);
 
     #[test]
-    fn next_to_the_terminal_where_there_is_room() {
-        let t = Rect::new(400, 100, 1400, 900);
-        assert_eq!(beside(t, &[ONE, TWO], S, 4.), Some(Rect::new(1404, 100, 1744, 400)));
-        assert_eq!(beside(Rect::new(960, 0, 1920, 1032), &[ONE, TWO], S, 4.), Some(Rect::new(616, 0, 956, 300)));
-        // No higher than it is, and not under the taskbar.
-        assert_eq!(beside(Rect::new(400, 100, 1400, 300), &[ONE], S, 4.), Some(Rect::new(1404, 100, 1744, 300)));
-        assert_eq!(beside(Rect::new(400, 800, 1400, 1200), &[ONE], S, 4.), Some(Rect::new(1404, 800, 1744, 1032)));
-    }
-
-    #[test]
-    fn never_on_it_nor_on_the_other_screen() {
-        assert_eq!(beside(TWO.work, &[ONE, TWO], S, 4.), None);
-        assert_eq!(beside(Rect::new(100, 50, 1900, 1000), &[ONE, TWO], S, 4.), None);
-        assert_eq!(beside(Rect::new(400, 950, 1400, 1200), &[ONE], S, 4.), None);
-        assert_eq!(beside(Rect::new(-31993, -32000, -31847, -31979), &[ONE, TWO], S, 4.), None);
-    }
-
-    #[test]
     fn it_is_as_large_as_the_screen_it_goes_to_asks_for() {
         let large = Screen { scale: 1.5, ..TWO };
-        // 510 wide there, 340 here: there is room for that.
-        assert_eq!(beside(Rect::new(500, 100, 1560, 900), &[ONE, large], S, 4.), Some(Rect::new(1564, 100, 1904, 400)));
-        assert_eq!(beside(Rect::new(2500, 100, 3440, 900), &[ONE, large], S, 4.), Some(Rect::new(1984, 100, 2494, 550)));
         assert_eq!(alone(Some((2000, 40)), S, &[ONE, large], 24.), Some(Rect::new(2000, 40, 2510, 490)));
     }
 
