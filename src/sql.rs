@@ -91,14 +91,16 @@ impl Sql {
         let lib = lib()?;
         // What was written last is in the file beside it while its program has it open. Without one there is nothing
         // more to read, and SQLite would make both files and leave them there: it is told that nothing will change.
-        let live = std::fs::metadata(beside(path, "-wal")).is_ok_and(|m| m.len() > 0) && beside(path, "-shm").is_file();
-        let name = CString::new(uri(path)? + if live { "?mode=ro&readonly_shm=1" } else { "?mode=ro&immutable=1" }).ok()?;
+        let live = || std::fs::metadata(beside(path, "-wal")).is_ok_and(|m| m.len() > 0) && beside(path, "-shm").is_file();
+        let was = live();
+        let name = CString::new(uri(path)? + if was { "?mode=ro" } else { "?mode=ro&immutable=1" }).ok()?;
         let mut db = std::ptr::null_mut();
         unsafe {
             let r = (lib.open)(name.as_ptr(), &mut db, READ_ONLY | URI, std::ptr::null());
             // There is one to close even if it failed.
             let s = Sql { lib, db };
-            (r == 0).then(|| {
+            // They are not touched before the first query: if its program has just closed it, it is read the next time.
+            (r == 0 && was == live()).then(|| {
                 (lib.timeout)(db, 50);
                 s
             })

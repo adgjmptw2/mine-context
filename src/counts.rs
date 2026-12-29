@@ -209,6 +209,8 @@ fn claude(l: &[u8], asked: &mut [Option<u64>; 2], midnight: u64, answers: &mut H
             let a = answers.entry(key(&id)).or_insert_with(|| Answer { name: names.of(By::Claude, model.as_deref().unwrap_or(""), l.effort.as_deref().unwrap_or("")), used: Used::default(), from: *asked, to: at });
             a.used = Used { all: a.used.all.max(all), out: a.used.out.max(out) };
             a.to = a.to.max(at);
+            // If another follows at once, it is asked for now.
+            *asked = Some(at);
         }
         _ => {}
     }
@@ -251,17 +253,21 @@ fn codex(l: &[u8], kind: &mut Kind, midnight: u64, names: &mut Names) {
         }
         ("response_item", k) => {
             let Some(t) = turn else { return };
-            if k.ends_with("_call_output") {
-                t.run = t.run.saturating_sub(1);
-                if t.run == 0 {
-                    t.ran += at.saturating_sub(std::mem::replace(&mut t.since, at));
+            match k {
+                "function_call" | "custom_tool_call" => {
+                    if t.run == 0 {
+                        t.since = at;
+                    }
+                    t.run += 1;
                 }
-            } else if k.ends_with("_call") && k != "web_search_call" {
-                // That one has no end of its own.
-                if t.run == 0 {
-                    t.since = at;
+                "function_call_output" | "custom_tool_call_output" if t.run > 0 => {
+                    t.run -= 1;
+                    if t.run == 0 {
+                        t.ran = t.ran.saturating_add(at.saturating_sub(t.since));
+                    }
                 }
-                t.run += 1;
+                // Others have no end of their own.
+                _ => {}
             }
         }
         _ => {}
@@ -349,7 +355,7 @@ impl Counts {
             // Another day: begun anew, with the logs that are written to in it. (What was read may be past its beginning.)
             self.midnight = midnight;
             // Codex may still hold on to those of the last day, and then they do not tell that they are written to.
-            self.files.retain(|_, f| matches!(f.kind, Kind::Codex { today, .. } if today.all > 0));
+            self.files.retain(|_, f| matches!(&f.kind, Kind::Codex { today, turn, .. } if today.all > 0 || turn.is_some()));
             for (path, f) in &mut self.files {
                 *f = One::open(path, true);
             }
@@ -373,7 +379,7 @@ impl Counts {
             for (i, p) in found.into_iter().enumerate() {
                 self.files.entry(p).or_insert_with_key(|p| One::open(p, i >= claude));
             }
-            self.talks.iter().for_each(|d| self.agy.find(d, since));
+            Self::there(&self.talks).into_iter().for_each(|d| self.agy.find(d, since));
         }
         for (path, f) in &mut self.files {
             if let Ok(false) = f.more(midnight, &mut self.answers, &mut self.names) {
@@ -585,15 +591,17 @@ mod tests {
         // Two tools at once, two seconds and four: four together. 400 tokens in ten seconds less four.
         let tools = l("01:00:02.000", "response_item", "\"type\":\"custom_tool_call\"") + &l("01:00:02.000", "response_item", "\"type\":\"function_call\"") + &l("01:00:04.000", "response_item", "\"type\":\"custom_tool_call_output\"") + &l("01:00:06.000", "response_item", "\"type\":\"function_call_output\"");
         put(&x, &(turn("gpt-6.3-astra", "high") + &tools + &count(&at("01:00:06.100"), 1000, 200, 1000) + &count(&at("01:00:09.000"), 2000, 400, 1000) + &done(1, 10_000)));
+        // One whose end is all there is of it takes nothing away.
+        put(&x, &(turn("gpt-6.3-astra", "low") + &l("01:00:01.000", "response_item", "\"type\":\"function_call_output\"") + &l("01:00:02.000", "response_item", "\"type\":\"web_search_call\"") + &count(&at("01:00:09.000"), 2100, 500, 100) + &done(0, 10_000)));
         // Given up, and one that said next to nothing.
-        put(&x, &(turn("gpt-6.3-astra", "xhigh") + &count(&at("01:00:09.000"), 3000, 900, 1000) + &l("01:00:10.000", "event_msg", "\"type\":\"turn_aborted\"") + &done(2, 10_000)));
+        put(&x, &(turn("gpt-6.3-astra", "xhigh") + &count(&at("01:00:09.000"), 3000, 900, 900) + &l("01:00:10.000", "event_msg", "\"type\":\"turn_aborted\"") + &done(2, 10_000)));
         put(&x, &(turn("gpt-6.3-astra", "xhigh") + &count(&at("01:00:09.000"), 3500, 930, 500) + &done(3, 10_000)));
         put(&x, &(turn("gpt-6.3-astra", "xhigh") + &count(&at("01:00:09.000"), 4500, 1330, 500) + &done(4, 10_000)));
         let mut c = Counts::new(&crate::homes::homes(&u, Default::default()));
         let day = ms(&at("00:00:00.000")).unwrap();
         let r = c.read(day, day).unwrap();
         assert_eq!(r.speeds.len(), 1);
-        assert_eq!((each(&r, "Astra 6.3"), r.speeds[0].deep.clone()), (vec![400. / 6., 40.], vec![("High".into(), 67), ("XHigh".into(), 40)]));
+        assert_eq!((each(&r, "Astra 6.3"), r.speeds[0].deep.clone()), (vec![10., 400. / 6., 40.], vec![("High".into(), 67), ("Low".into(), 10), ("XHigh".into(), 40)]));
         std::fs::remove_dir_all(&u).unwrap();
     }
 

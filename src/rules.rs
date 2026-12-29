@@ -22,25 +22,36 @@ const CODEX: u64 = 32 * 1024;
 const AGY: u64 = 24_000;
 /// Shown; of the others their hint tells.
 const MOST: usize = 2;
-const NEAR: f32 = 0.95;
-const HIGH: f32 = 0.8;
+/// Percent.
+const NEAR: u64 = 95;
+const HIGH: u64 = 80;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Memory,
     Claude,
-    /// Read up to so much by Codex.
-    Codex(u64),
+    /// Read by Codex up to so much of all of them; and by AGY, too?
+    Codex(u64, bool),
     Agy,
-    /// An AGENTS.md of a project: Codex reads it, and AGY if there is one.
-    Both(u64),
 }
 
 struct Found {
     kind: Kind,
-    path: PathBuf,
+    /// Several are read as one.
+    paths: Vec<PathBuf>,
     /// Whose it is, for when there are two of the same name.
     of: String,
+}
+
+impl Found {
+    fn name(&self) -> String {
+        let n = name(self.paths.last().unwrap());
+        if self.paths.len() > 1 { format!("{n} {}개", self.paths.len()) } else { n }
+    }
+
+    fn same(&self, o: &Found) -> bool {
+        self.paths.iter().map(|p| one(p)).eq(o.paths.iter().map(|p| one(p)))
+    }
 }
 
 pub struct Reader {
@@ -52,6 +63,15 @@ pub struct Reader {
 /// As Claude Code names a folder's own among its projects.
 pub fn folder(cwd: &str) -> String {
     cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// The folder a repository's own `.git` is in, if `root` is only a second place to work in it (`git worktree`).
+fn first(root: &Path) -> Option<PathBuf> {
+    let to = std::fs::read_to_string(root.join(".git")).ok()?;
+    let to = root.join(to.trim().strip_prefix("gitdir:")?.trim());
+    // <first>\.git\worktrees\<name>
+    let git = to.parent().filter(|w| w.file_name().is_some_and(|n| n == "worktrees"))?.parent()?;
+    Some(git.parent()?.to_owned())
 }
 
 fn name(p: &Path) -> String {
@@ -66,20 +86,20 @@ impl Reader {
     /// `open`: Claude Code's folder and the folder it works in, of each open conversation.
     pub fn read(&mut self, open: &[(PathBuf, String)]) -> Rules {
         let (found, notes) = self.found(open);
-        let mut seen = Vec::new();
         let mut all: Vec<(f32, Rule)> = Vec::new();
-        for f in &found {
-            let id = one(&f.path);
-            if seen.contains(&id) {
+        for (i, f) in found.iter().enumerate() {
+            if found[..i].iter().any(|o| o.same(f)) {
                 continue;
             }
-            seen.push(id);
-            let Some((size, lines)) = self.size(&f.path) else { continue };
-            let file = name(&f.path);
-            let two = found.iter().any(|o| name(&o.path) == file && one(&o.path) != one(&f.path));
-            all.push(rule(f.kind, if two { format!("{} · {file}", f.of) } else { file }, size, lines));
+            let sizes: Vec<(&Path, u64, u64)> = f.paths.iter().filter_map(|p| self.size(p).map(|(size, lines)| (p.as_path(), size, lines))).collect();
+            if sizes.is_empty() {
+                continue;
+            }
+            let file = f.name();
+            let two = found.iter().any(|o| o.name() == file && !o.same(f));
+            all.push(rule(f.kind, if two { format!("{} · {file}", f.of) } else { file }, &sizes, &self.homes.codex));
         }
-        self.lines.retain(|p, _| found.iter().any(|f| f.path == *p));
+        self.lines.retain(|p, _| found.iter().any(|f| f.paths.contains(p)));
         // The fullest first; those that are as full stay as they were found.
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         let rest: Vec<String> = all.iter().skip(MOST).map(|(_, r)| format!("{} {}%", r.name, r.percent)).collect();
@@ -92,45 +112,57 @@ impl Reader {
 
     fn found(&self, open: &[(PathBuf, String)]) -> (Vec<Found>, Option<Notes>) {
         let mut all = Vec::new();
-        let mut add = |kind, path: PathBuf, of: &str| {
-            if path.is_file() {
-                all.push(Found { kind, path, of: of.to_owned() });
+        let mut add = |kind, paths: Vec<PathBuf>, of: &str| {
+            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+            if !paths.is_empty() {
+                all.push(Found { kind, paths, of: of.to_owned() });
             }
         };
         let most = self.homes.codex.iter().find_map(|c| told(&std::fs::read_to_string(c.join("config.toml")).ok()?)).unwrap_or(CODEX);
-        let agy = self.homes.gemini.is_dir();
-        let mut memories: Vec<PathBuf> = Vec::new();
+        let (codex, agy) = (self.homes.codex.iter().any(|c| c.is_dir()), self.homes.gemini.is_dir());
+        // Of a folder's two, Codex reads the first there is.
+        let agents = |d: &Path| ["AGENTS.override.md", "AGENTS.md"].map(|f| d.join(f)).into_iter().find(|p| p.is_file());
+        let global = self.homes.codex.iter().find_map(|c| agents(c));
+        for h in &self.homes.claude {
+            add(Kind::Claude, vec![h.dir.join("CLAUDE.md")], "모든 대화");
+        }
+        let (mut memories, mut alone): (Vec<PathBuf>, bool) = (Vec::new(), true);
         for (home, cwd) in open {
             let at = Path::new(cwd);
-            let of = name(at);
             // One for a whole repository, wherever in it the work is.
             let root = at.ancestors().find(|d| d.join(".git").exists());
-            let own = [Some(at), root].into_iter().flatten().map(|d| home.join("projects").join(folder(&d.to_string_lossy())).join("memory")).find(|d| d.is_dir());
-            if let Some(m) = own {
-                add(Kind::Memory, m.join("MEMORY.md"), &of);
+            let own = [root.and_then(first), root.map(Path::to_owned), Some(at.to_owned())].into_iter().flatten().map(|d| (home.join("projects").join(folder(&d.to_string_lossy())).join("memory"), name(&d))).find(|d| d.0.is_dir());
+            if let Some((m, of)) = own {
+                add(Kind::Memory, vec![m.join("MEMORY.md")], &of);
                 if memories.iter().all(|o| one(o) != one(&m)) {
                     memories.push(m);
                 }
             }
             for d in at.ancestors() {
                 for f in ["CLAUDE.md", ".claude\\CLAUDE.md", "CLAUDE.local.md"] {
-                    add(Kind::Claude, d.join(f), &name(d));
+                    add(Kind::Claude, vec![d.join(f)], &name(d));
                 }
             }
-            for d in at.ancestors().take_while(|d| root.map_or(*d == at, |r| d.starts_with(r))) {
-                add(if agy { Kind::Both(most.min(AGY)) } else { Kind::Both(most) }, d.join("AGENTS.md"), &name(d));
-                add(Kind::Agy, d.join("GEMINI.md"), &name(d));
+            // From the repository's folder down to where the work is.
+            let mut down: Vec<&Path> = at.ancestors().take_while(|d| root.map_or(*d == at, |r| d.starts_with(r))).collect();
+            down.reverse();
+            let here: Vec<PathBuf> = down.iter().filter_map(|d| agents(d)).collect();
+            if codex && !here.is_empty() {
+                alone = false;
+                add(Kind::Codex(most, agy), global.iter().cloned().chain(here).collect(), &name(at));
+            }
+            for d in down.into_iter().filter(|_| agy) {
+                add(Kind::Agy, vec![d.join("GEMINI.md")], &name(d));
+                if !codex {
+                    add(Kind::Agy, vec![d.join("AGENTS.md")], &name(d));
+                }
             }
         }
-        for h in &self.homes.claude {
-            add(Kind::Claude, h.dir.join("CLAUDE.md"), "모든 대화");
-        }
-        for c in &self.homes.codex {
-            let own = c.join("AGENTS.override.md");
-            add(Kind::Codex(most), if own.is_file() { own } else { c.join("AGENTS.md") }, "Codex");
+        if alone {
+            add(Kind::Codex(most, false), global.into_iter().collect(), "Codex");
         }
         for f in ["GEMINI.md", "AGENTS.md", "config\\GEMINI.md", "config\\AGENTS.md"] {
-            add(Kind::Agy, self.homes.gemini.join(f), "AGY");
+            add(Kind::Agy, vec![self.homes.gemini.join(f)], "AGY");
         }
         let mut each: Vec<(String, u64)> = memories.iter().flat_map(|m| std::fs::read_dir(m).into_iter().flatten().flatten()).filter_map(|f| {
             let n = f.file_name().to_string_lossy().into_owned();
@@ -162,34 +194,43 @@ fn told(toml: &str) -> Option<u64> {
     l.split_once('=')?.1.split('#').next()?.trim().replace('_', "").parse().ok().filter(|n| *n > 0)
 }
 
-/// How full it is, and what is shown of it.
-fn rule(kind: Kind, name: String, size: u64, lines: u64) -> (f32, Rule) {
-    let of = |n: u64, most: u64| n as f32 / most as f32;
-    let (full, value, short, tip) = match kind {
+/// How full it is, and what is shown of it. `files`: each with its bytes and lines.
+fn rule(kind: Kind, name: String, files: &[(&Path, u64, u64)], codex: &[PathBuf]) -> (f32, Rule) {
+    let (size, lines) = files.iter().fold((0, 0), |a, f| (a.0 + f.1, a.1 + f.2));
+    let of = |(n, most): (u64, u64)| n as f32 / most as f32;
+    let bytes = |(n, most): (u64, u64)| [format!("{} / {} B", commas(n), commas(most)), format!("{} B", commas(n))];
+    let cut = "넘으면 그 뒤는 읽히지 않아요";
+    let (full, value, tip) = match kind {
         Kind::Memory => {
-            let (a, b) = (of(size, MEMORY), of(lines, MEMORY_LINES));
-            let by_size = [format!("{} / {} B", commas(size), commas(MEMORY)), format!("{} B", commas(size))];
-            let by_lines = [format!("{lines} / {MEMORY_LINES}줄"), format!("{lines}줄")];
-            let [value, short] = if a >= b { by_size } else { by_lines };
-            (a.max(b), value, short, format!("Claude가 대화를 열 때마다 읽는 메모 목록\r\n{} / {}바이트, {lines} / {MEMORY_LINES}줄\r\n둘 중 하나라도 넘으면 그 뒤는 읽히지 않아요", commas(size), commas(MEMORY)))
+            let (a, b) = ((size, MEMORY), (lines, MEMORY_LINES));
+            let tip = format!("Claude가 대화를 열 때마다 읽는 메모 목록\r\n{} / {}바이트, {lines} / {MEMORY_LINES}줄\r\n둘 중 하나라도 {cut}", commas(size), commas(MEMORY));
+            if of(a) >= of(b) { (a, bytes(a), tip) } else { (b, [format!("{lines} / {MEMORY_LINES}줄"), format!("{lines}줄")], tip) }
         }
-        Kind::Claude => (of(lines, ADVISED), format!("{lines} / 권장 {ADVISED}줄"), format!("{lines}줄"), format!("Claude가 대화를 열 때마다 읽는 규칙\r\n{lines}줄, {}바이트\r\n{ADVISED}줄 아래를 권해요. 넘어도 잘리지는 않아요", commas(size))),
-        Kind::Codex(most) | Kind::Both(most) => {
-            let who = if kind == Kind::Codex(most) { "Codex가 읽는 규칙" } else { "Codex와 AGY가 읽는 규칙" };
-            (of(size, most), format!("{} / {} B", commas(size), commas(most)), format!("{} B", commas(size)), format!("{who}\r\n{} / {}바이트\r\n넘으면 그 뒤는 읽히지 않아요", commas(size), commas(most)))
+        Kind::Claude => ((lines, ADVISED), [format!("{lines} / 권장 {ADVISED}줄"), format!("{lines}줄")], format!("Claude가 대화를 열 때마다 읽는 규칙\r\n{lines}줄, {}바이트\r\n{ADVISED}줄 아래를 권해요. 넘어도 잘리지는 않아요", commas(size))),
+        Kind::Codex(most, agy) => {
+            // AGY goes by each file, and does not read Codex's own.
+            let largest = files.iter().filter(|f| agy && !codex.iter().any(|c| f.0.starts_with(c))).map(|f| f.1).max().unwrap_or(0);
+            let (all, each) = ((size, most), (largest, AGY));
+            let (full, whose) = if of(each) > of(all) { (each, "AGY") } else { (all, "Codex") };
+            let mut tip = format!("{}\r\n{} / {}바이트 ({whose} 기준)\r\n{cut}", if agy { "Codex와 AGY가 읽는 규칙" } else { "Codex가 읽는 규칙" }, commas(full.0), commas(full.1));
+            if files.len() > 1 {
+                files.iter().for_each(|f| tip.push_str(&format!("\r\n{}  {} B", f.0.display(), commas(f.1))));
+            }
+            (full, bytes(full), tip)
         }
-        Kind::Agy => (of(size, AGY), format!("{} / {} B", commas(size), commas(AGY)), format!("{} B", commas(size)), format!("AGY가 읽는 규칙\r\n{} / {}바이트\r\n넘으면 그 뒤는 읽히지 않아요", commas(size), commas(AGY))),
-    };
-    // Nothing of a CLAUDE.md is lost: it is never more than a hint.
-    let tone = match kind {
-        Kind::Claude if full > 1. => Tone::High,
-        Kind::Claude => Tone::Calm,
-        _ if full >= NEAR => Tone::Near,
-        _ if full >= HIGH => Tone::High,
-        _ => Tone::Calm,
+        Kind::Agy => ((size, AGY), bytes((size, AGY)), format!("AGY가 읽는 규칙\r\n{} / {}바이트\r\n{cut}", commas(size), commas(AGY))),
     };
     // Rounded down: it is not full before it is.
-    (full, Rule { name, value: [value, short], percent: (full * 100. + 0.001) as u64, fill: full.min(1.), tone, tip })
+    let (percent, fill) = (full.0.saturating_mul(100) / full.1, of(full));
+    // Nothing of a CLAUDE.md is lost: it is never more than a hint.
+    let tone = match kind {
+        Kind::Claude if fill > 1. => Tone::High,
+        Kind::Claude => Tone::Calm,
+        _ if percent >= NEAR => Tone::Near,
+        _ if percent >= HIGH => Tone::High,
+        _ => Tone::Calm,
+    };
+    (fill, Rule { name, value, percent, fill: fill.min(1.), tone, tip })
 }
 
 #[cfg(test)]
@@ -228,20 +269,37 @@ mod tests {
         assert_eq!(files, [("MEMORY.md".into(), "20 / 200줄".into(), 10, Tone::Calm)]);
         assert_eq!(notes.unwrap().each, [("b.MD".into(), 7), ("a.md".into(), 5)]);
         put(m.join("MEMORY.md"), &"x".repeat(24_000));
+        // Without Codex and AGY nobody reads this one.
         put(work.join("AGENTS.md"), &"x".repeat(26_214));
+        assert_eq!(read(&mut r).0.len(), 1);
+        std::fs::create_dir_all(u.join(".codex")).unwrap();
         put(work.join("CLAUDE.md"), &"x\n".repeat(150));
         assert_eq!(read(&mut r).0, [("MEMORY.md".into(), "24,000 / 25,000 B".into(), 96, Tone::Near), ("AGENTS.md".into(), "26,214 / 32,768 B".into(), 79, Tone::Calm)]);
         assert!(r.read(&open).files[0].tip.ends_with("그 밖에: CLAUDE.md 75%"));
-        // AGY is here, too, and reads less of it; Codex has one of its own, and is told to read more.
-        std::fs::create_dir_all(u.join(".gemini")).unwrap();
+        // Codex reads its own and one further down with it, and there another before it: together they are too much.
         put(u.join(".codex\\AGENTS.md"), &"x".repeat(100));
+        put(work.join("sub\\AGENTS.md"), &"x".repeat(30_000));
+        put(work.join("sub\\AGENTS.override.md"), &"x".repeat(7_000));
+        assert_eq!(read(&mut r).0[0], ("AGENTS.override.md 3개".into(), "33,314 / 32,768 B".into(), 101, Tone::Near));
+        // It is told to read more; AGY is here, too, and reads less of each.
         put(u.join(".codex\\config.toml"), "model = 'x'\nproject_doc_max_bytes = 65_536 # more\n[a]\nproject_doc_max_bytes = 1\n");
-        let (files, _) = read(&mut r);
-        assert_eq!(files[0], ("app · AGENTS.md".into(), "26,214 / 24,000 B".into(), 109, Tone::Near));
-        assert!(r.read(&open).files[0].tip.contains("Codex · AGENTS.md 0%"));
+        assert_eq!(read(&mut r).0[0].0, "MEMORY.md");
+        std::fs::create_dir_all(u.join(".gemini")).unwrap();
+        let first = r.read(&open).files[0].clone();
+        assert_eq!((first.value[0].as_str(), first.percent), ("26,214 / 24,000 B", 109));
+        assert!(first.tip.starts_with("Codex와 AGY가 읽는 규칙") && first.tip.contains("(AGY 기준)") && first.tip.contains("sub\\AGENTS.override.md  7,000 B"));
+        // One for all conversations goes by that, though it is over the folder as well.
+        put(claude.join("CLAUDE.md"), "x\n");
+        assert!(r.read(&open).files[0].tip.contains("모든 대화 · CLAUDE.md 0%"));
+        std::fs::remove_file(claude.join("CLAUDE.md")).unwrap();
         // A long CLAUDE.md is all read.
         put(work.join("CLAUDE.md"), &"x\n".repeat(500));
         assert_eq!(read(&mut r).0[0], ("CLAUDE.md".into(), "500 / 권장 200줄".into(), 250, Tone::High));
+        // Another place to work in the same repository has the same notes.
+        let tree = u.join("tree");
+        put(tree.join(".git"), &format!("gitdir: {}\n", work.join(".git\\worktrees\\tree").display().to_string().replace('\\', "/")));
+        let there = [(claude.clone(), tree.to_string_lossy().into_owned())];
+        assert_eq!(r.read(&there).notes.unwrap().each.len(), 2);
         std::fs::remove_dir_all(&u).unwrap();
         assert!(read(&mut r).0.is_empty() && r.lines.is_empty());
     }

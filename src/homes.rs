@@ -70,7 +70,7 @@ pub fn homes(user: &Path, named: Named) -> Homes {
 fn accounts(toml: &str, user: &Path) -> Vec<Account> {
     let mut all: Vec<Account> = Vec::new();
     let mut inside = false;
-    for l in toml.lines().map(str::trim) {
+    for l in toml.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if l.starts_with('[') {
             let head = l.split('#').next().unwrap_or_default().replace(' ', "");
             let vendor = ["claude", "codex"].into_iter().find(|v| head == format!("[[{v}]]"));

@@ -64,7 +64,8 @@ pub fn lay(w: f32, room: f32, mut cells: [usize; 5]) -> (Vec<Place>, f32) {
     let high = |cells: &[usize; 5]| PARTS.iter().zip(cells).map(|(p, n)| p.whole(w, *n)).sum::<f32>();
     let notes = Part::Notes as usize;
     while cells[notes] > 1 && high(&cells) > room {
-        cells[notes] -= 1;
+        // One line under their own would only say again how many there are.
+        cells[notes] -= if cells[notes] == 3 { 2 } else { 1 };
     }
     for p in LEAST_FIRST {
         if high(&cells) <= room {
@@ -286,7 +287,7 @@ mod tests {
         assert_eq!(each(-20.), []);
         // Unfolded the notes give way one by one, and their own line stays.
         let notes = |room: f32| parts(room, [4, 4, 1, 1, 9]).iter().filter(|p| **p == Part::Notes).count();
-        assert_eq!((notes(1000.), notes(272. + 3. * 24.), notes(272.), notes(271.)), (9, 4, 1, 0));
+        assert_eq!((notes(1000.), notes(272. + 3. * 24.), notes(272. + 2. * 24.), notes(272. + 24.), notes(272.), notes(271.)), (9, 4, 3, 1, 1, 0));
     }
 
     #[test]

@@ -337,7 +337,7 @@ impl Ui {
         let (name, length, left, right) = match n.line(i, lines) {
             Some((name, length)) if i > 0 => (name, length, a.left + 10., a.right),
             _ => {
-                let icon = if self.keep.borrow().notes { "\u{E70E}" } else { "\u{E70D}" };
+                let icon = if lines > 1 { "\u{E70E}" } else { "\u{E70D}" };
                 let used = self.write(p, icon, &f.arrow, c, a.right, y + 1., 20., true);
                 (format!("메모 {}개", n.each.len()), n.size(), a.left, a.right - used - 8.)
             }

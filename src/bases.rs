@@ -1,7 +1,7 @@
 //! What AGY and OpenCode keep of their answers, both in databases: which model, how many tokens, how long it took. What
 //! was said is not looked at.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -31,9 +31,8 @@ fn stamp(db: &Path) -> Stamp {
 #[derive(Default)]
 struct Talk {
     stamp: Stamp,
-    /// The first answer that was not read whole yet.
-    next: i64,
-    said: Vec<Said>,
+    /// By their number; none: it was not written to its end when it was looked at.
+    said: BTreeMap<i64, Option<Said>>,
 }
 
 #[derive(Default)]
@@ -65,6 +64,10 @@ impl Agy {
     pub fn read(&mut self, names: &mut Names) {
         for (path, t) in &mut self.talks {
             let now = stamp(path);
+            // One that is gone keeps what was said in it.
+            if now[0].is_none() {
+                continue;
+            }
             // It could not be read (it was just being written): again the next time.
             if now != t.stamp && t.more(path, names) {
                 t.stamp = now;
@@ -73,32 +76,29 @@ impl Agy {
     }
 
     pub fn said(&self) -> impl Iterator<Item = &Said> {
-        self.talks.values().flat_map(|t| &t.said)
+        self.talks.values().flat_map(|t| t.said.values().flatten())
     }
 }
 
 impl Talk {
     fn more(&mut self, path: &Path, names: &mut Names) -> bool {
         let Some(db) = Sql::open(path) else { return false };
-        let mut new = Vec::new();
-        let whole = db.each("select idx, data from gen_metadata where idx >= ?1 order by idx", self.next, |r| {
-            let Some(i) = r.int(0) else { return };
-            new.push((i, answer(r.bytes(1), &db, names)));
+        // From the first that was not whole on.
+        let from = self.said.iter().find(|s| s.1.is_none()).or(self.said.last_key_value()).map_or(0, |s| *s.0);
+        let (mut new, mut steps) = (Vec::new(), true);
+        let whole = db.each("select idx, data from gen_metadata where idx >= ?1", from, |r| {
+            new.extend(r.int(0).map(|i| (i, answer(r.bytes(1), &db, names, &mut steps))));
         });
-        if !whole {
-            return false;
+        if whole && steps {
+            self.said.extend(new);
         }
-        for (i, said) in &new {
-            self.said.extend(said);
-            // The last one may not be written to its end yet.
-            self.next = if said.is_some() { i + 1 } else { *i };
-        }
-        true
+        whole && steps
     }
 }
 
-/// One of `gen_metadata`: a message whose fields have numbers, not names. Found by looking at what they are.
-fn answer(b: &[u8], db: &Sql, names: &mut Names) -> Option<Said> {
+/// One of `gen_metadata`: a message whose fields have numbers, not names. Found by looking at what they are. `whole` is
+/// false if its step could not be read.
+fn answer(b: &[u8], db: &Sql, names: &mut Names, whole: &mut bool) -> Option<Said> {
     let m = bytes(b, &[1])?;
     let n = |i: u32| int(m, &[4, i]).unwrap_or(0);
     // Said to it, written by it (what it thought is in it), and read again from what it was told before.
@@ -109,19 +109,21 @@ fn answer(b: &[u8], db: &Sql, names: &mut Names) -> Option<Said> {
     // Its own step is the first of those that came of it; it says when it ended.
     let step = steps(b)?;
     let mut at = None;
-    db.each("select metadata from steps where idx = ?1", step, |r| at = bytes(r.bytes(0), &[8]).or(bytes(r.bytes(0), &[7])).map(time));
+    *whole &= db.each("select metadata from steps where idx = ?1", step, |r| at = [8, 7].iter().find_map(|i| bytes(r.bytes(0), &[*i]).map(time).filter(|t| *t > 0)));
     let text = |i: u32| bytes(m, &[i]).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("");
     // "Gemini Neon (High)", and `gemini-4-neon`.
     let (title, id) = (text(21), text(19));
     let (plain, deep) = title.strip_suffix(')').and_then(|t| t.rsplit_once(" (")).unwrap_or((title, ""));
     let model = if id.is_empty() { plain } else { id };
     (used.all > 0 && !model.is_empty()).then_some(())?;
-    Some(Said { name: names.of(By::Agy, model, deep), used, at: at.filter(|t| *t > 0)?, took })
+    Some(Said { name: names.of(By::Agy, model, deep), used, at: at?, took })
 }
 
 enum Value<'a> {
     Int(u64),
     Bytes(&'a [u8]),
+    /// One of 4 or 8 bytes: none of those that are looked for.
+    Other,
 }
 
 fn number(b: &mut &[u8]) -> Option<u64> {
@@ -147,8 +149,8 @@ fn field<'a>(b: &mut &'a [u8]) -> Option<(u32, Value<'a>)> {
     };
     let v = match head & 7 {
         0 => return Some(((head >> 3) as u32, Value::Int(number(b)?))),
-        1 => Value::Bytes(cut(8)?),
-        5 => Value::Bytes(cut(4)?),
+        1 => cut(8).map(|_| Value::Other)?,
+        5 => cut(4).map(|_| Value::Other)?,
         2 => {
             let n = number(b)?;
             Value::Bytes(b.split_at_checked(usize::try_from(n).ok()?).map(|(a, rest)| {
@@ -179,8 +181,9 @@ fn bytes<'a>(b: &'a [u8], path: &[u32]) -> Option<&'a [u8]> {
     if let Value::Bytes(v) = find(b, path)? { Some(v) } else { None }
 }
 
+/// None too if it is less than nothing.
 fn int(b: &[u8], path: &[u32]) -> Option<u64> {
-    if let Value::Int(v) = find(b, path)? { Some(v) } else { None }
+    if let Value::Int(v) = find(b, path)? { Some(v).filter(|v| *v <= i64::MAX as u64) } else { None }
 }
 
 /// Seconds and billionths, as ms.
@@ -193,6 +196,7 @@ fn steps(b: &[u8]) -> Option<i64> {
     let n = match find(b, &[2])? {
         Value::Int(n) => n,
         Value::Bytes(mut all) => number(&mut all)?,
+        Value::Other => return None,
     };
     i64::try_from(n).ok()
 }
@@ -221,7 +225,7 @@ impl OpenCode {
     /// All of today's: they are few, and an index leads to them.
     pub fn read(&mut self, midnight: u64, names: &mut Names) {
         let now = stamp(&self.db);
-        if now == self.stamp {
+        if now == self.stamp || now[0].is_none() {
             return;
         }
         let Some(db) = Sql::open(&self.db) else { return };
@@ -243,7 +247,7 @@ fn one(r: &Row, names: &mut Names) -> Option<Said> {
     let (from, at) = (n(7), n(8));
     let text = |i: i32| std::str::from_utf8(r.bytes(i)).unwrap_or("");
     let deep = text(1);
-    (used.all > 0 && at > 0 && !text(0).is_empty()).then(|| Said { name: names.of(By::OpenCode, text(0), if deep == "default" { "" } else { deep }), used, at, took: at.saturating_sub(from) })
+    (used.all > 0 && at > 0 && !text(0).is_empty()).then(|| Said { name: names.of(By::OpenCode, text(0), if deep == "default" { "" } else { deep }), used, at, took: if from > 0 { at.saturating_sub(from) } else { 0 } })
 }
 
 #[cfg(test)]
@@ -316,16 +320,26 @@ pub mod tests {
         make(&p, &("delete from gen_metadata where idx=1;".to_owned() + &agy(1, 1_798_520_009_000, 90, 0, 1, "XHigh")));
         a.read(&mut names);
         assert_eq!((said(&a).len(), said(&a)[1].name), (2, 1));
-        // Nonsense in it.
-        make(&p, "insert into gen_metadata values(2, x'0affffffff7f01', 0); insert into gen_metadata values(3, x'', 0); insert into gen_metadata values(4, null, 0)");
+        // Two at once, and the first of them is the last to be written to its end.
+        make(&p, &("insert into gen_metadata values(2, x'0a00', 0);".to_owned() + &agy(3, 1_798_520_010_000, 90, 0, 1, "High")));
         a.read(&mut names);
-        assert_eq!(said(&a).len(), 2);
+        assert_eq!(said(&a).len(), 3);
+        make(&p, &("delete from gen_metadata where idx=2;".to_owned() + &agy(2, 1_798_520_011_000, 90, 0, 1, "High")));
+        a.read(&mut names);
+        a.read(&mut names);
+        assert_eq!(said(&a).len(), 4);
+        // Nonsense in it.
+        make(&p, "insert into gen_metadata values(12, x'0affffffff7f01', 0); insert into gen_metadata values(13, x'', 0); insert into gen_metadata values(9223372036854775807, null, 0)");
+        a.read(&mut names);
+        assert_eq!(said(&a).len(), 4);
         // Others in the folder, and long ago.
         std::fs::write(dir.join("x.db-shm"), "").unwrap();
         let mut b = Agy::default();
         b.find(&dir, SystemTime::now() + std::time::Duration::from_secs(60));
         assert!(b.talks.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+        a.read(&mut names);
+        assert_eq!(said(&a).len(), 4);
     }
 
     #[test]
