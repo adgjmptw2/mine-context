@@ -52,7 +52,7 @@ try {
     $q = $d.Start($Exe, "`"--data=$a`" `"--user=$h`"")
     Check 'and it comes back up' ((Wait-For { !$d.Runs($q) }) -and (Wait-For { & $same $d.Rect($w) (60, 70, 480, 370) })) "$($d.Rect($w))"
     $d.Click($w, 420 - 8 - 16, 18)
-    Check 'the cross ends it' (Wait-For { !$d.Runs($p) })
+    Check 'the cross ends it, at once' (Wait-For { !$d.Runs($p) } 500)
     $p = Open $a $h; $w = $d.Window($p)
     Check 'the next time it is there again, as large' (& $same $d.Rect($w) (60, 70, 480, 370)) "$($d.Rect($w))"
     Check 'and still under others' (!$d.OnTop($w))

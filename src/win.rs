@@ -182,6 +182,10 @@ pub fn run(class: &str, data: PathBuf, homes: impl FnOnce() -> Vec<Home> + Send 
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        // Now, not as the program ends: Direct2D then waits three seconds for threads that are gone, and as long as it
+        // is there it cannot be started again.
+        UI.with(|u| u.take());
+        drop(ui);
         Ok(())
     }
 }
